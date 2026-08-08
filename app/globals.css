@@ -1,0 +1,68 @@
+@import url('https://fonts.googleapis.com/css2?family=Baloo+2:wght@500;600;700;800&family=Nunito:wght@400;600;700;800&display=swap');
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --gold: #f0b429;
+  --gold-light: #ffe08a;
+  --panel: #0f1b33;
+  --panel-2: #142544;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  height: 100%;
+  background: radial-gradient(1200px 800px at 50% -10%, #1c2f57 0%, #0a1120 55%, #060a14 100%);
+  color: #f4f6fb;
+  font-family: 'Nunito', system-ui, sans-serif;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.font-display { font-family: 'Baloo 2', system-ui, sans-serif; }
+
+.text-outline {
+  text-shadow: 0 2px 0 rgba(0,0,0,0.35), 0 0 18px rgba(240,180,41,0.25);
+}
+
+.gold-border {
+  border: 2px solid var(--gold);
+  box-shadow: 0 0 0 1px rgba(240,180,41,0.35), 0 10px 24px rgba(0,0,0,0.45);
+}
+
+.panel {
+  background: linear-gradient(180deg, var(--panel-2), var(--panel));
+  border-radius: 20px;
+}
+
+.btn-gold {
+  background: linear-gradient(180deg, #ffd766, #e79a13);
+  color: #2a1a02;
+  border: 2px solid #a86a06;
+  box-shadow: 0 6px 0 #a86a06, 0 10px 18px rgba(0,0,0,0.4);
+  transition: transform .12s ease, box-shadow .12s ease;
+}
+.btn-gold:hover { transform: translateY(-1px); }
+.btn-gold:active { transform: translateY(3px); box-shadow: 0 2px 0 #a86a06, 0 4px 10px rgba(0,0,0,0.4); }
+.btn-gold:disabled { filter: grayscale(0.5) opacity(0.55); cursor: not-allowed; transform: none; box-shadow: 0 6px 0 #a86a06; }
+
+.btn-ghost {
+  background: rgba(255,255,255,0.06);
+  border: 2px solid rgba(255,255,255,0.18);
+  transition: background .15s ease, transform .12s ease;
+}
+.btn-ghost:hover { background: rgba(255,255,255,0.12); }
+.btn-ghost:active { transform: translateY(2px); }
+
+.scrollbar-thin::-webkit-scrollbar { width: 6px; height: 6px; }
+.scrollbar-thin::-webkit-scrollbar-thumb { background: rgba(240,180,41,0.5); border-radius: 4px; }
+
+@keyframes pulseSoft { 0%,100% { opacity: 1; } 50% { opacity: .55; } }
+.pulse-soft { animation: pulseSoft 1.5s ease-in-out infinite; }
+
+@keyframes ringGlow {
+  0%,100% { box-shadow: 0 0 0 0 rgba(240,180,41,0.6); }
+  50% { box-shadow: 0 0 0 8px rgba(240,180,41,0); }
+}
+.ring-glow { animation: ringGlow 1.4s ease-in-out infinite; }
