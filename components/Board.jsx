@@ -232,11 +232,30 @@ onClick={() => onTokenClick(t.idx)} speedMs={speedMs}
 );
 }
 
+// Same angle convention as radialGeometry's internal toXY (0 = north,
+// clockwise) — kept local to the renderer since it's purely a visual
+// helper for the new edge-to-edge wedge/hub/arrow shapes below and has
+// no bearing on token positions (those still come from `geo` untouched).
+function polar(angleDeg, r) {
+const a = ((angleDeg - 90) * Math.PI) / 180;
+return { x: r * Math.cos(a), y: r * Math.sin(a) };
+}
+
+// Keeps a rim label upright/readable regardless of which side of the
+// board it's on (a naive rotation would render the bottom-half labels
+// upside down).
+function labelAngle(a) {
+const norm = ((a % 360) + 360) % 360;
+return norm > 90 && norm < 270 ? a + 180 : a;
+}
+
 function RadialBoard({ game, movable, onTokenClick, tokens, speedMs, burst, ghosts, movers }) {
 const geo = useMemo(() => radialGeometry(game.layout.n), [game.layout.n]);
+const n = geo.n;
 const ringGlobal = [];
 for (let g = 0; g < geo.ringLen; g++) ringGlobal.push(g);
 const safeSet = geo.safe;
+const spreadFull = 360 / n; // edge-to-edge, no gap — tiles into a solid n-gon board outline
 
 return (
 <svg viewBox={boardViewBox(game.layout)} className="w-full h-full select-none block" style={{ pointerEvents: "none" }}>
@@ -248,11 +267,14 @@ return (
 </defs>
 <circle cx={0} cy={0} r={geo.rBase + CELL * 2.4} fill="url(#radialBg)" />
 
-{/* base wedges — wide at the rim, tapering to a point at the ring,
-exactly like the classic board's colored corner squares but bent
-into a pie slice. Drawn first so everything else layers on top. */}
+{/* base wedges — solid, edge-to-edge (no angular gap), so together they
+tile into one clean n-sided board outline like a real printed board,
+each player owning exactly one edge/point of the polygon */}
 {game.layout.colors.map((color, i) => {
-const pts = geo.armTrianglePoints(i);
+const a = geo.armAngle(i);
+const p1 = polar(a - spreadFull / 2, geo.rBase);
+const p2 = polar(a + spreadFull / 2, geo.rBase);
+const p3 = polar(a, geo.wedgeApex);
 const gid = `radial-base-${color}`;
 return (
 <g key={color}>
@@ -263,8 +285,8 @@ return (
 </radialGradient>
 </defs>
 <polygon
-points={pts.map((p) => `${p.x},${p.y}`).join(" ")}
-fill={`url(#${gid})`} stroke="#fff" strokeOpacity={0.3} strokeWidth={2}
+points={`${p1.x},${p1.y} ${p2.x},${p2.y} ${p3.x},${p3.y}`}
+fill={`url(#${gid})`} stroke="#0a1425" strokeOpacity={0.5} strokeWidth={3}
 strokeLinejoin="round"
 />
 </g>
@@ -276,8 +298,8 @@ board's cream-colored token tray */}
 {game.layout.colors.map((color, i) => {
 const p = geo.baseBoxPixel(i);
 return (
-<circle key={`box-${color}`} cx={p.x} cy={p.y} r={CELL * 1.55} fill="#fbf7ec"
-stroke={COLOR_HEX[color]} strokeWidth={2} opacity={0.96}
+<rect key={`box-${color}`} x={p.x - CELL * 1.15} y={p.y - CELL * 1.15} width={CELL * 2.3} height={CELL * 2.3} rx={CELL * 0.4}
+fill="#fbf7ec" stroke={COLOR_HEX[color]} strokeWidth={2} opacity={0.96}
 style={{ filter: "drop-shadow(0 3px 5px rgba(0,0,0,0.25))" }} />
 );
 })}
@@ -285,31 +307,31 @@ style={{ filter: "drop-shadow(0 3px 5px rgba(0,0,0,0.25))" }} />
 <g key={`slots-${color}`}>
 {[0, 1, 2, 3].map((slot) => {
 const p = geo.basePixel(i, slot);
-return <circle key={slot} cx={p.x} cy={p.y} r={CELL * 0.32} fill="none" stroke={COLOR_HEX[color]} strokeWidth={2} strokeDasharray="3 4" opacity={0.35} />;
+return <circle key={slot} cx={p.x} cy={p.y} r={CELL * 0.26} fill="none" stroke={COLOR_HEX[color]} strokeWidth={2} strokeDasharray="3 4" opacity={0.35} />;
 })}
 </g>
 ))}
 
-{/* player color labels around the rim */}
+{/* player labels — angled tangent to the board's outer rim, banner-style.
+A light halo (paintOrder stroke) keeps the dark text readable no
+matter how saturated the wedge color underneath is. */}
 {game.layout.colors.map((color, i) => {
+const a = geo.armAngle(i);
 const p = geo.labelPixel(i);
 return (
 <text key={`label-${color}`} x={p.x} y={p.y} textAnchor="middle" dominantBaseline="middle"
-fontSize={CELL * 0.34} fontWeight={800} fill={COLOR_HEX[color]} opacity={0.85}
+fontSize={CELL * 0.3} fontWeight={800} fill="#0a1425"
+stroke="#fff" strokeWidth={3} strokeOpacity={0.55} paintOrder="stroke"
+transform={`rotate(${labelAngle(a)} ${p.x} ${p.y})`}
 style={{ fontFamily: "'Baloo 2', system-ui, sans-serif" }}>
 {COLOR_NAME[color]}
 </text>
 );
 })}
 
-{/* ring track backdrop (donut) so the path reads as one continuous lane */}
-<circle cx={0} cy={0} r={geo.rRing} fill="none" stroke="#111d38" strokeWidth={geo.ringBandWidth} opacity={0.9} />
-<circle cx={0} cy={0} r={geo.rRing} fill="none" stroke="#2a3c66" strokeWidth={1.5} opacity={0.6} />
-
 {/* home stretch lanes — lead INWARD from the ring to the hub (that's
-where "home"/finish is), drawn on top of the ring band so each
-lane visibly emerges from the track and runs to the center,
-mirroring the square board's solid colored strip */}
+where "home"/finish is), drawn as a solid colored lane with square
+cells, mirroring the square board's colored strip */}
 {game.layout.colors.map((color, i) => {
 const outer = geo.homeCellPixel(i, 0);
 const inner = geo.homeCellPixel(i, 5);
@@ -319,28 +341,70 @@ return (
 stroke={COLOR_HEX[color]} strokeWidth={CELL * 0.6} strokeLinecap="round" />
 {Array.from({ length: 6 }).map((_, k) => {
 const p = geo.homeCellPixel(i, k);
-return <circle key={k} cx={p.x} cy={p.y} r={CELL * 0.22} fill={COLOR_HEX[color]} stroke="#fff" strokeOpacity={0.45} strokeWidth={1} />;
+return (
+<rect key={k} x={p.x - CELL * 0.24} y={p.y - CELL * 0.24} width={CELL * 0.48} height={CELL * 0.48} rx={3}
+fill={COLOR_HEX[color]} stroke="#fff" strokeOpacity={0.45} strokeWidth={1} />
+);
 })}
 </g>
 );
 })}
 
-{/* ring cells */}
+{/* ring cells — square tiles (classic-Ludo look) instead of plain dots,
+sitting directly on the background so the path reads as a string of
+tiles rather than a filled circular track. Sized to exactly match
+what the ring radius was solved for, so cells never overlap however
+many players/cells are on the board. */}
 {ringGlobal.map((g) => {
 const p = geo.ringCellPixel(g);
 const safe = safeSet.has(g);
+const half = geo.ringCellSize / 2;
 return (
 <g key={g}>
-<circle cx={p.x} cy={p.y} r={CELL * 0.3} fill="#fbf7ec" stroke="#d8cfb5" strokeWidth={1} />
-{safe && <Star x={p.x} y={p.y} size={7} fill="#e8c766" />}
+<rect x={p.x - half} y={p.y - half} width={geo.ringCellSize} height={geo.ringCellSize} rx={Math.min(4, half)}
+fill="#fbf7ec" stroke="#d8cfb5" strokeWidth={1} />
+{safe && <Star x={p.x} y={p.y} size={Math.min(7, half * 0.9)} fill="#e8c766" />}
 </g>
 );
 })}
 
-{/* hub — the actual "home" tokens are heading toward */}
-<circle cx={0} cy={0} r={geo.rHub} fill="#151f38" stroke="#f0b429" strokeOpacity={0.5} strokeWidth={2.5} />
-<circle cx={0} cy={0} r={geo.rHub * 0.55} fill="#f0b429" opacity={0.9} />
-<circle cx={0} cy={0} r={geo.rHub * 0.55} fill="none" stroke="#fff" strokeOpacity={0.4} strokeWidth={1.5} />
+{/* directional arrows at each arm's entry cell, showing which way
+tokens travel around the shared path — colored per that arm's color */}
+{game.layout.colors.map((color, i) => {
+const startG = i * 13;
+const a0 = geo.ringCellPixel(startG);
+const a1 = geo.ringCellPixel((startG + 1) % geo.ringLen);
+const dx = a1.x - a0.x, dy = a1.y - a0.y;
+const len = Math.hypot(dx, dy) || 1;
+const ux = dx / len, uy = dy / len;
+const midA = geo.ringAngle(startG);
+const outward = polar(midA, geo.rRing + geo.ringCellSize);
+const back = { x: outward.x - ux * CELL * 0.32, y: outward.y - uy * CELL * 0.32 };
+const fwd = { x: outward.x + ux * CELL * 0.32, y: outward.y + uy * CELL * 0.32 };
+const nx = -uy, ny = ux;
+const wing1 = { x: back.x + nx * CELL * 0.18, y: back.y + ny * CELL * 0.18 };
+const wing2 = { x: back.x - nx * CELL * 0.18, y: back.y - ny * CELL * 0.18 };
+return (
+<polygon key={`arrow-${color}`}
+points={`${fwd.x},${fwd.y} ${wing1.x},${wing1.y} ${wing2.x},${wing2.y}`}
+fill={COLOR_HEX[color]} opacity={0.85} stroke="#fff" strokeOpacity={0.4} strokeWidth={0.75} />
+);
+})}
+
+{/* hub — a rotated n-gon (echoing the board's own arm count) instead of
+a plain circle, matching the polygon board outline it sits inside */}
+{(() => {
+const hubPts = [];
+for (let i = 0; i < n; i++) hubPts.push(polar(geo.armAngle(i) - spreadFull / 2, geo.rHub));
+const points = hubPts.map((p) => `${p.x},${p.y}`).join(" ");
+return (
+<>
+<polygon points={points} fill="#151f38" stroke="#f0b429" strokeOpacity={0.5} strokeWidth={2.5} strokeLinejoin="round" />
+<circle cx={0} cy={0} r={geo.rHub * 0.5} fill="#f0b429" opacity={0.9} />
+<circle cx={0} cy={0} r={geo.rHub * 0.5} fill="none" stroke="#fff" strokeOpacity={0.4} strokeWidth={1.5} />
+</>
+);
+})()}
 
 {burst && <CaptureBurst x={burst.x} y={burst.y} />}
 
