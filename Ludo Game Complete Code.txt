@@ -1,0 +1,3417 @@
+
+// app\api\login\route.js
+import { NextResponse } from "next/server";
+import { verifyUser } from "../../../config/users.js";
+import { SESSION_COOKIE } from "../../../lib/auth.js";
+
+export async function POST(req) {
+const { username, password } = await req.json();
+if (!verifyUser(username, password)) {
+return NextResponse.json({ ok: false, error: "Invalid username or password." }, { status: 401 });
+}
+const res = NextResponse.json({ ok: true, username });
+res.cookies.set(SESSION_COOKIE, username, {
+httpOnly: true,
+sameSite: "lax",
+path: "/",
+maxAge: 60 * 60 * 12, // 12h — this is a private party game, not a bank
+});
+return res;
+}
+
+====================================================================
+// app\api\logout\route.js
+import { NextResponse } from "next/server";
+import { SESSION_COOKIE } from "../../../lib/auth.js";
+
+export async function POST() {
+const res = NextResponse.json({ ok: true });
+res.cookies.set(SESSION_COOKIE, "", { path: "/", maxAge: 0 });
+return res;
+}
+
+====================================================================
+// app\api\state\route.js
+import { NextResponse } from "next/server";
+import { SESSION_COOKIE } from "../../../lib/auth.js";
+import { isHost } from "../../../config/users.js";
+
+export async function GET(req) {
+const username = req.cookies.get(SESSION_COOKIE)?.value || null;
+if (!username) return NextResponse.json({ authed: false });
+return NextResponse.json({ authed: true, username, isHost: isHost(username) });
+}
+
+====================================================================
+// app\game\page.js
+"use client";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
+import { useSocket } from "../../hooks/useSocket.js";
+import Board from "../../components/Board.jsx";
+import Dice3D from "../../components/Dice3D.jsx";
+import PlayerHUD from "../../components/PlayerHUD.jsx";
+import TopBar from "../../components/TopBar.jsx";
+import Chat, { ReactionBar, ReactionFeed } from "../../components/Chat.jsx";
+import VictoryScreen from "../../components/VictoryScreen.jsx";
+import { COLOR_HEX, COLOR_NAME, textOn } from "../../lib/colors.js";
+import { unlockAudio, playDiceShuffle, playMove, playCapture, playSafe, playVictory } from "../../lib/sound.js";
+
+const MIN_SHUFFLE_MS = 1000;
+
+export default function GamePage() {
+const router = useRouter();
+const {
+connected, session, game, diceEvent, chatLog, reactionFeed, typingUsers,
+rollDice, moveToken, sendChat, setTyping, sendReaction, playAgain, endGame,
+} = useSocket();
+const [rolling, setRolling] = useState(false);
+const [autoPlay, setAutoPlay] = useState(false);
+const rollStartRef = useRef(0);
+const settleTimerRef = useRef(null);
+const autoRollTimerRef = useRef(null);
+const prevGameRef = useRef(null);
+const wonSoundPlayed = useRef(false);
+
+useEffect(() => {
+if (game && game.status === "configuring") router.push("/room");
+}, [game, router]);
+
+// Dice must visibly shuffle for at least MIN_SHUFFLE_MS even if the
+// server answers instantly — otherwise on a fast connection it can
+// "start and stop immediately" with no sense of a roll happening.
+useEffect(() => {
+if (!diceEvent) return;
+const elapsed = performance.now() - rollStartRef.current;
+const remaining = Math.max(0, MIN_SHUFFLE_MS - elapsed);
+clearTimeout(settleTimerRef.current);
+settleTimerRef.current = setTimeout(() => setRolling(false), remaining);
+return () => clearTimeout(settleTimerRef.current);
+// eslint-disable-next-line react-hooks/exhaustive-deps
+}, [diceEvent]);
+
+// Sound effects, driven by diffing the previous vs. new authoritative
+// state rather than guessing client-side — so remote players hear the
+// right sound too, not just whoever clicked roll/move.
+useEffect(() => {
+const prev = prevGameRef.current;
+if (prev && game && game.status === "playing") {
+const soundOn = !!game.settings.sound;
+const capturedNow = game.lastCapture && (!prev.lastCapture || game.lastCapture.at !== prev.lastCapture.at);
+if (capturedNow) {
+playCapture(soundOn);
+} else {
+let moved = false;
+let safeLanded = false;
+game.layout.colors.forEach((color) => {
+const prevArr = prev.tokens[color] || [];
+const curArr = (game.tokens[color] || []);
+curArr.forEach((pos, idx) => {
+if (prevArr[idx] === pos) return;
+moved = true;
+if (pos >= 0 && pos <= game.layout.ringLen - 2) {
+const g = (game.layout.startOffset[color] + pos) % game.layout.ringLen;
+if (g % 13 === 8) safeLanded = true; // the mid-arm safe star; skip the trivial "just left base" one
+}
+});
+});
+if (safeLanded) playSafe(soundOn);
+else if (moved) playMove(soundOn);
+}
+}
+prevGameRef.current = game;
+}, [game]);
+
+useEffect(() => {
+if (game?.status === "finished" && !wonSoundPlayed.current) {
+wonSoundPlayed.current = true;
+playVictory(!!game.settings.sound);
+}
+if (game?.status !== "finished") wonSoundPlayed.current = false;
+}, [game]);
+
+const currentColor = game?.turn?.order?.[game.turn.colorIndex];
+const myPlayer = useMemo(() => game?.players.find((p) => p.username === session?.username), [game, session]);
+const currentPlayer = useMemo(() => game?.players.find((p) => p.colors.includes(currentColor)), [game, currentColor]);
+const controlsCurrent = useMemo(() => {
+if (!game || !currentColor || !myPlayer) return false;
+if (myPlayer.colors.includes(currentColor)) return true;
+if (session?.isHost) {
+const owner = game.players.find((p) => p.colors.includes(currentColor));
+if (owner?.isLocal) return true;
+}
+return false;
+}, [game, currentColor, myPlayer, session]);
+
+const canRoll = useMemo(
+() => !!game && controlsCurrent && game.turn.rolled === null && game.status === "playing",
+[game, controlsCurrent]
+);
+
+// "Auto" toggle: rolls for the player the instant it's their turn. The
+// server's own autoMove setting (host-controlled) still decides whether
+// an equivalent-outcome move resolves itself afterward — this only
+// automates the tap on the dice, never the choice when one genuinely
+// exists (the player still picks in that case).
+useEffect(() => {
+if (!autoPlay || !canRoll || rolling) return;
+clearTimeout(autoRollTimerRef.current);
+autoRollTimerRef.current = setTimeout(() => { handleRoll(); }, 600);
+return () => clearTimeout(autoRollTimerRef.current);
+// eslint-disable-next-line react-hooks/exhaustive-deps
+}, [autoPlay, canRoll, rolling]);
+
+if (!game || !session) {
+return (
+<main className="min-h-screen flex items-center justify-center">
+<p className="text-white/60 font-semibold">Loading table…</p>
+</main>
+);
+}
+
+const movableColor = game.turn.rolled !== null ? currentColor : null;
+
+function handleRoll() {
+if (!canRoll) return;
+unlockAudio();
+playDiceShuffle(!!game.settings.sound);
+rollStartRef.current = performance.now();
+setRolling(true);
+rollDice();
+}
+
+return (
+<main className="min-h-screen px-3 sm:px-4 py-4 sm:py-6 max-w-7xl mx-auto pb-24">
+<TopBar session={session} connected={connected} onEndGame={endGame} />
+
+<div className="grid lg:grid-cols-[260px_1fr_300px] gap-4 lg:gap-6">
+<div className="space-y-3 sm:space-y-4 order-2 lg:order-1">
+<PlayerHUD game={game} currentColor={currentColor} />
+<div className="panel gold-border rounded-3xl p-3 sm:p-4 text-center">
+<p className="text-xs uppercase tracking-wide text-white/50 font-bold mb-2">Current Turn</p>
+<p className="font-display font-extrabold text-xl sm:text-2xl text-outline" style={{ color: "var(--gold-light)" }}>
+{currentPlayer?.username || "—"}
+</p>
+<span
+style={{ background: COLOR_HEX[currentColor], color: textOn(currentColor) }}
+className="font-display font-bold text-xs px-3 py-1 rounded-full inline-block mt-1.5"
+>
+{COLOR_NAME[currentColor]}
+</span>
+<p className="text-white/50 text-xs mt-2">{controlsCurrent ? "It's your move!" : `Waiting for ${currentPlayer?.username || "them"}…`}</p>
+</div>
+</div>
+
+<div className="order-1 lg:order-2 space-y-3 sm:space-y-4">
+<Board
+game={game}
+movableColor={movableColor}
+movableIndices={game.turn.movable}
+onTokenClick={(idx) => controlsCurrent && moveToken(idx)}
+lastCapture={game.lastCapture}
+/>
+<div className="flex items-center justify-center gap-6">
+<Dice3D
+value={diceEvent?.value ?? game.turn.rolled ?? 1}
+rolling={rolling}
+spinTick={diceEvent?.t}
+disabled={!canRoll || rolling}
+onRoll={handleRoll}
+accent={COLOR_HEX[currentColor]}
+label={canRoll ? "Tap to roll" : rolling ? "Rolling…" : "Waiting…"}
+size={80}
+/>
+<button
+onClick={() => setAutoPlay((v) => !v)}
+title="Auto-roll on your turn — you still pick when a real choice exists"
+className={`flex flex-col items-center justify-center gap-1 rounded-2xl border-2 px-4 py-3 font-display font-bold text-xs uppercase tracking-wide transition ${
+autoPlay ? "bg-amber-400 text-ink border-amber-300" : "border-white/20 text-white/60 hover:bg-white/10"
+}`}
+>
+<span className="text-lg leading-none">{autoPlay ? "⚡" : "🖐️"}</span>
+Auto {autoPlay ? "On" : "Off"}
+</button>
+</div>
+<ReactionBar sendReaction={sendReaction} />
+</div>
+
+<div className="order-3 space-y-3 sm:space-y-4">
+<Chat chatLog={chatLog} sendChat={sendChat} setTyping={setTyping} typingUsers={typingUsers} username={session.username} />
+</div>
+</div>
+
+<ReactionFeed feed={reactionFeed} />
+
+{game.status === "finished" && (
+<VictoryScreen
+game={game} session={session}
+onPlayAgain={() => playAgain()}
+onBackToConfig={() => router.push("/room")}
+/>
+)}
+</main>
+);
+}
+
+====================================================================
+// app\globals.css
+@import url('https://fonts.googleapis.com/css2?family=Baloo+2:wght@500;600;700;800&family=Nunito:wght@400;600;700;800&display=swap');
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+--gold: #f0b429;
+--gold-light: #ffe08a;
+--panel: #0f1b33;
+--panel-2: #142544;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+height: 100%;
+background: radial-gradient(1200px 800px at 50% -10%, #1c2f57 0%, #0a1120 55%, #060a14 100%);
+color: #f4f6fb;
+font-family: 'Nunito', system-ui, sans-serif;
+-webkit-tap-highlight-color: transparent;
+}
+
+.font-display { font-family: 'Baloo 2', system-ui, sans-serif; }
+
+.text-outline {
+text-shadow: 0 2px 0 rgba(0,0,0,0.35), 0 0 18px rgba(240,180,41,0.25);
+}
+
+.gold-border {
+border: 2px solid var(--gold);
+box-shadow: 0 0 0 1px rgba(240,180,41,0.35), 0 10px 24px rgba(0,0,0,0.45);
+}
+
+.panel {
+background: linear-gradient(180deg, var(--panel-2), var(--panel));
+border-radius: 20px;
+}
+
+.btn-gold {
+background: linear-gradient(180deg, #ffd766, #e79a13);
+color: #2a1a02;
+border: 2px solid #a86a06;
+box-shadow: 0 6px 0 #a86a06, 0 10px 18px rgba(0,0,0,0.4);
+transition: transform .12s ease, box-shadow .12s ease;
+}
+.btn-gold:hover { transform: translateY(-1px); }
+.btn-gold:active { transform: translateY(3px); box-shadow: 0 2px 0 #a86a06, 0 4px 10px rgba(0,0,0,0.4); }
+.btn-gold:disabled { filter: grayscale(0.5) opacity(0.55); cursor: not-allowed; transform: none; box-shadow: 0 6px 0 #a86a06; }
+
+.btn-ghost {
+background: rgba(255,255,255,0.06);
+border: 2px solid rgba(255,255,255,0.18);
+transition: background .15s ease, transform .12s ease;
+}
+.btn-ghost:hover { background: rgba(255,255,255,0.12); }
+.btn-ghost:active { transform: translateY(2px); }
+
+.scrollbar-thin::-webkit-scrollbar { width: 6px; height: 6px; }
+.scrollbar-thin::-webkit-scrollbar-thumb { background: rgba(240,180,41,0.5); border-radius: 4px; }
+
+@keyframes pulseSoft { 0%,100% { opacity: 1; } 50% { opacity: .55; } }
+.pulse-soft { animation: pulseSoft 1.5s ease-in-out infinite; }
+
+@keyframes ringGlow {
+0%,100% { box-shadow: 0 0 0 0 rgba(240,180,41,0.6); }
+50% { box-shadow: 0 0 0 8px rgba(240,180,41,0); }
+}
+.ring-glow { animation: ringGlow 1.4s ease-in-out infinite; }
+
+====================================================================
+// app\layout.js
+import "./globals.css";
+
+export const metadata = {
+title: "Private Ludo — Friends Only",
+description: "A private, real-time, cross-device Ludo game for one group of friends.",
+};
+
+export default function RootLayout({ children }) {
+return (
+<html lang="en">
+<body className="min-h-screen font-sans antialiased">{children}</body>
+</html>
+);
+}
+
+====================================================================
+// app\login\page.js
+import LoginForm from "../../components/LoginForm.jsx";
+
+export default function LoginPage() {
+return (
+<main className="min-h-screen flex items-center justify-center px-4">
+<div className="w-full max-w-sm">
+<div className="text-center mb-6">
+<div className="text-5xl mb-2 animate-floaty">🎲</div>
+<h1 className="font-display text-3xl font-extrabold text-outline" style={{ color: "var(--gold-light)" }}>
+PRIVATE LUDO
+</h1>
+<p className="text-white/50 text-sm mt-1">Friends-only table · one game at a time</p>
+</div>
+<LoginForm />
+</div>
+</main>
+);
+}
+
+====================================================================
+// app\page.js
+import { redirect } from "next/navigation";
+import { cookies } from "next/headers";
+import { SESSION_COOKIE } from "../lib/auth.js";
+
+export default function Home() {
+const user = cookies().get(SESSION_COOKIE)?.value;
+redirect(user ? "/room" : "/login");
+}
+
+====================================================================
+// app\room\page.js
+"use client";
+import { useEffect } from "react";
+import { useRouter } from "next/navigation";
+import { useSocket } from "../../hooks/useSocket.js";
+import HostPanel from "../../components/HostPanel.jsx";
+import WaitingRoomView from "../../components/WaitingRoomView.jsx";
+import TopBar from "../../components/TopBar.jsx";
+
+export default function RoomPage() {
+const router = useRouter();
+const { connected, session, game, startErrors, updateSettings, assignPlayer, addLocalGuest, startMatch, endGame } = useSocket();
+
+useEffect(() => {
+if (game && (game.status === "playing" || game.status === "finished")) {
+router.push("/game");
+}
+}, [game, router]);
+
+if (!game || !session) {
+return (
+<main className="min-h-screen flex items-center justify-center">
+<div className="text-center">
+<div className="text-5xl animate-floaty mb-3">🎲</div>
+<p className="text-white/60 font-semibold">{connected ? "Joining the table…" : "Connecting…"}</p>
+</div>
+</main>
+);
+}
+
+return (
+<main className="min-h-screen px-3 sm:px-4 py-4 sm:py-6 max-w-6xl mx-auto">
+<TopBar session={session} connected={connected} onEndGame={endGame} />
+{session.isHost ? (
+<HostPanel
+game={game} session={session} startErrors={startErrors}
+actions={{ updateSettings, assignPlayer, addLocalGuest, startMatch }}
+/>
+) : (
+<WaitingRoomView game={game} />
+)}
+</main>
+);
+}
+
+====================================================================
+// components\Board.jsx
+"use client";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+CELL, SQUARE_PATH, SQUARE_QUAD, SQUARE_BASE_SLOTS, radialGeometry,
+} from "../lib/gameEngine.js";
+import { buildRenderTokens, boardViewBox, squareCellPixel, SQUARE_BOARD_SIZE, buildCaptureWaypoints, buildForwardWaypoints } from "../lib/boardGeometry.js";
+import { COLOR_HEX, COLOR_LIGHT, COLOR_DARK, COLOR_NAME } from "../lib/colors.js";
+
+const SAFE_SQUARE = new Set([0, 8, 13, 21, 26, 34, 39, 47]);
+
+function Star({ x, y, size = 8, fill = "#ffffff" }) {
+const pts = [];
+for (let i = 0; i < 10; i++) {
+const r = i % 2 === 0 ? size : size * 0.42;
+const a = (Math.PI / 5) * i - Math.PI / 2;
+pts.push([x + r * Math.cos(a), y + r * Math.sin(a)]);
+}
+return <polygon points={pts.map((p) => p.join(",")).join(" ")} fill={fill} opacity={0.92} />;
+}
+
+function CaptureBurst({ x, y }) {
+return (
+<g transform={`translate(${x},${y})`} style={{ pointerEvents: "none" }}>
+<circle r={4} fill="#fff">
+<animate attributeName="r" values="4;28" dur="0.55s" fill="freeze" />
+<animate attributeName="opacity" values="0.9;0" dur="0.55s" fill="freeze" />
+</circle>
+{Array.from({ length: 8 }).map((_, i) => {
+const a = (Math.PI / 4) * i;
+return (
+<line key={i} x1={0} y1={0} x2={Math.cos(a) * 8} y2={Math.sin(a) * 8}
+stroke="#ffcf4d" strokeWidth={3} strokeLinecap="round">
+<animate attributeName="x2" values={`${Math.cos(a) * 8};${Math.cos(a) * 32}`} dur="0.5s" fill="freeze" />
+<animate attributeName="y2" values={`${Math.sin(a) * 8};${Math.sin(a) * 32}`} dur="0.5s" fill="freeze" />
+<animate attributeName="opacity" values="1;0" dur="0.5s" fill="freeze" />
+</line>
+);
+})}
+</g>
+);
+}
+
+function TokenGlyph({ t, color, size, movable, onClick, speedMs, noTransition }) {
+const hex = COLOR_HEX[color], light = COLOR_LIGHT[color], dark = COLOR_DARK[color];
+const gid = `tok-${color}-${t.idx}`;
+return (
+<g
+transform={`translate(${t.x},${t.y})`}
+style={{
+transition: noTransition ? "none" : `transform ${speedMs}ms cubic-bezier(.33,.68,.3,1)`,
+cursor: movable ? "pointer" : "default",
+pointerEvents: movable ? "auto" : "none",
+}}
+onClick={movable ? onClick : undefined}
+>
+{movable && (
+<>
+{/* soft glow underlay — reads on both light and dark cells */}
+<circle r={size * 1.35} fill="#ffd766" opacity={0.22}>
+<animate attributeName="r" values={`${size * 1.15};${size * 1.5};${size * 1.15}`} dur="1.3s" repeatCount="indefinite" />
+</circle>
+{/* dark contrast ring so the bright ring pops on any background */}
+<circle r={size * 1.05} fill="none" stroke="#000" strokeOpacity={0.4} strokeWidth={size * 0.16}>
+<animate attributeName="r" values={`${size * 0.95};${size * 1.2};${size * 0.95}`} dur="1.1s" repeatCount="indefinite" />
+</circle>
+{/* crisp bright ring */}
+<circle r={size * 1.05} fill="none" stroke="#fff2c4" strokeWidth={size * 0.1}>
+<animate attributeName="r" values={`${size * 0.95};${size * 1.2};${size * 0.95}`} dur="1.1s" repeatCount="indefinite" />
+<animate attributeName="opacity" values="1;0.6;1" dur="1.1s" repeatCount="indefinite" />
+</circle>
+{/* invisible larger hit-circle — real tap target, generous for mobile */}
+<circle r={size * 1.5} fill="transparent" />
+</>
+)}
+<g className={movable ? "animate-floaty" : ""} style={{ transformOrigin: "center", pointerEvents: "none" }}>
+<ellipse cx={0} cy={size * 0.62} rx={size * 0.62} ry={size * 0.2} fill="rgba(0,0,0,0.35)" />
+<defs>
+<radialGradient id={gid} cx="35%" cy="28%" r="75%">
+<stop offset="0%" stopColor={light} />
+<stop offset="100%" stopColor={hex} />
+</radialGradient>
+</defs>
+<circle r={size * 0.62} fill={`url(#${gid})`} stroke={dark} strokeWidth={2} />
+<circle r={size * 0.62} fill="none" stroke="#fff" strokeOpacity={0.35} strokeWidth={1.5} />
+<circle r={size * 0.24} fill="#fff" opacity={0.9} />
+<circle r={size * 0.24} fill="none" stroke={dark} strokeWidth={1.5} opacity={0.5} />
+</g>
+</g>
+);
+}
+
+function CaptureGhost({ color, x, y, size }) {
+return (
+<g transform={`translate(${x},${y})`} style={{ pointerEvents: "none" }} opacity={0.96}>
+<ellipse cx={0} cy={size * 0.62} rx={size * 0.55} ry={size * 0.17} fill="rgba(0,0,0,0.3)" />
+<circle r={size * 0.56} fill={COLOR_LIGHT[color]} stroke={COLOR_DARK[color]} strokeWidth={2} opacity={0.92} />
+<circle r={size * 0.56} fill="none" stroke="#fff" strokeOpacity={0.5} strokeWidth={1.2} />
+</g>
+);
+}
+
+// The real token's look, but driven by an external x/y every animation
+// frame instead of a CSS transition — used while a token is mid-run so
+// forward moves trace the actual path smoothly, same as capture ghosts.
+function MovingToken({ color, x, y, size }) {
+const hex = COLOR_HEX[color], light = COLOR_LIGHT[color], dark = COLOR_DARK[color];
+return (
+<g transform={`translate(${x},${y})`} style={{ pointerEvents: "none" }}>
+<ellipse cx={0} cy={size * 0.62} rx={size * 0.62} ry={size * 0.2} fill="rgba(0,0,0,0.35)" />
+<circle r={size * 0.62} fill={light} stroke={dark} strokeWidth={2} />
+<circle r={size * 0.62} fill="none" stroke="#fff" strokeOpacity={0.35} strokeWidth={1.5} />
+<circle r={size * 0.24} fill="#fff" opacity={0.9} />
+<circle r={size * 0.24} fill="none" stroke={dark} strokeWidth={1.5} opacity={0.5} />
+</g>
+);
+}
+
+// easeInOutQuad — gentle accel/decel so the bump-home run doesn't feel robotic
+function easeInOutQuad(t) {
+return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+}
+
+// Runs one continuous rAF tween along a dense waypoint polyline (instead of
+// chaining a setTimeout per waypoint, which drifts and looks stepped).
+// Calls onFrame(x,y) every frame and onDone() once the tween completes.
+function tweenAlongPath(waypoints, totalMs, onFrame, onDone) {
+const n = waypoints.length - 1;
+const start = performance.now();
+let raf;
+function tick(now) {
+const raw = Math.min(1, (now - start) / totalMs);
+const eased = easeInOutQuad(raw);
+const pos = eased * n;
+const i0 = Math.floor(pos);
+const i1 = Math.min(n, i0 + 1);
+const frac = pos - i0;
+const a = waypoints[i0], b = waypoints[i1];
+onFrame(a.x + (b.x - a.x) * frac, a.y + (b.y - a.y) * frac);
+if (raw < 1) raf = requestAnimationFrame(tick);
+else onDone();
+}
+raf = requestAnimationFrame(tick);
+return () => cancelAnimationFrame(raf);
+}
+
+function SquareBoard({ game, movable, onTokenClick, tokens, speedMs, burst, ghosts, movers }) {
+const activeColors = game.layout.colors;
+const activeSet = new Set(activeColors);
+const cx = SQUARE_BOARD_SIZE / 2, cy = cx;
+
+return (
+<svg viewBox={boardViewBox(game.layout)} className="w-full h-full select-none block" style={{ pointerEvents: "none" }}>
+<defs>
+<linearGradient id="woodBg" x1="0" y1="0" x2="1" y2="1">
+<stop offset="0%" stopColor="#0f1b33" />
+<stop offset="100%" stopColor="#0a1425" />
+</linearGradient>
+</defs>
+<rect x={0} y={0} width={SQUARE_BOARD_SIZE} height={SQUARE_BOARD_SIZE} rx={26} fill="url(#woodBg)" />
+
+{/* four quadrant bases */}
+{Object.entries(SQUARE_QUAD).map(([color, q]) => {
+const ox = q.c * CELL, oy = q.r * CELL;
+const active = activeSet.has(color);
+const gid = `base-${color}`;
+return (
+<g key={color} opacity={active ? 1 : 0.28}>
+<defs>
+<radialGradient id={gid} cx="35%" cy="30%" r="80%">
+<stop offset="0%" stopColor={active ? COLOR_LIGHT[color] : "#3a4459"} />
+<stop offset="100%" stopColor={active ? COLOR_HEX[color] : "#232b3d"} />
+</radialGradient>
+</defs>
+<rect x={ox} y={oy} width={CELL * 6} height={CELL * 6} fill={`url(#${gid})`} rx={16} />
+<rect x={ox + 3} y={oy + 3} width={CELL * 6 - 6} height={CELL * 6 - 6} fill="none" stroke="#fff" strokeOpacity={0.35} strokeWidth={2} rx={14} />
+<rect x={ox + CELL * 0.85} y={oy + CELL * 0.85} width={CELL * 4.3} height={CELL * 4.3} fill="#fbf7ec" rx={14} style={{ filter: "drop-shadow(0 3px 5px rgba(0,0,0,0.18))" }} />
+{SQUARE_BASE_SLOTS.map(([r, c], i) => (
+<circle key={i} cx={(q.c + c) * CELL} cy={(q.r + r) * CELL} r={14} fill="none" stroke={COLOR_HEX[color]} strokeWidth={2} strokeDasharray="3 4" opacity={0.3} />
+))}
+</g>
+);
+})}
+
+{/* ring path cells */}
+{SQUARE_PATH.map(([r, c], i) => {
+const p = squareCellPixel(r, c);
+const safe = SAFE_SQUARE.has(i);
+return (
+<g key={i}>
+<rect x={p.x - CELL / 2 + 1.5} y={p.y - CELL / 2 + 1.5} width={CELL - 3} height={CELL - 3} rx={5} fill="#fbf7ec" stroke="#d8cfb5" strokeWidth={1} />
+{safe && <Star x={p.x} y={p.y} size={8} fill="#e8c766" />}
+</g>
+);
+})}
+
+{/* home stretches */}
+{activeColors.map((color) => {
+const cols = { red: [[7, 1], [7, 2], [7, 3], [7, 4], [7, 5], [7, 6]], green: [[1, 7], [2, 7], [3, 7], [4, 7], [5, 7], [6, 7]], yellow: [[7, 13], [7, 12], [7, 11], [7, 10], [7, 9], [7, 8]], blue: [[13, 7], [12, 7], [11, 7], [10, 7], [9, 7], [8, 7]] }[color];
+return cols.map(([r, c], i) => {
+const p = squareCellPixel(r, c);
+return <rect key={`${color}-${i}`} x={p.x - CELL / 2 + 1.5} y={p.y - CELL / 2 + 1.5} width={CELL - 3} height={CELL - 3} fill={COLOR_HEX[color]} opacity={0.85} rx={4} />;
+});
+})}
+
+{/* center hub */}
+<g>
+<polygon points={`${cx - CELL * 1.5},${cy - CELL * 1.5} ${cx},${cy} ${cx - CELL * 1.5},${cy + CELL * 1.5}`} fill={activeSet.has("red") ? COLOR_HEX.red : "#2b3550"} />
+<polygon points={`${cx - CELL * 1.5},${cy - CELL * 1.5} ${cx},${cy} ${cx + CELL * 1.5},${cy - CELL * 1.5}`} fill={activeSet.has("green") ? COLOR_HEX.green : "#2b3550"} />
+<polygon points={`${cx + CELL * 1.5},${cy - CELL * 1.5} ${cx},${cy} ${cx + CELL * 1.5},${cy + CELL * 1.5}`} fill={activeSet.has("yellow") ? COLOR_HEX.yellow : "#2b3550"} />
+<polygon points={`${cx - CELL * 1.5},${cy + CELL * 1.5} ${cx},${cy} ${cx + CELL * 1.5},${cy + CELL * 1.5}`} fill={activeSet.has("blue") ? COLOR_HEX.blue : "#2b3550"} />
+<circle cx={cx} cy={cy} r={7} fill="#fff" opacity={0.85} />
+</g>
+
+{burst && <CaptureBurst x={burst.x} y={burst.y} />}
+
+{tokens.filter((t) => t.kind !== "finished").map((t) => (
+<TokenGlyph
+key={`${t.color}-${t.idx}`} t={t} color={t.color} size={CELL * 0.4}
+movable={movable && movable.color === t.color && movable.indices.includes(t.idx)}
+onClick={() => onTokenClick(t.idx)} speedMs={speedMs}
+/>
+))}
+
+{ghosts.map((g) => (
+<CaptureGhost key={g.id} color={g.color} x={g.x} y={g.y} size={CELL * 0.4} />
+))}
+
+{movers.map((m) => (
+<MovingToken key={m.id} color={m.color} x={m.x} y={m.y} size={CELL * 0.4} />
+))}
+</svg>
+);
+}
+
+// Same angle convention as radialGeometry's internal toXY (0 = north,
+// clockwise) — kept local to the renderer since it's purely a visual
+// helper for the new edge-to-edge wedge/hub/arrow shapes below and has
+// no bearing on token positions (those still come from `geo` untouched).
+function polar(angleDeg, r) {
+const a = ((angleDeg - 90) * Math.PI) / 180;
+return { x: r * Math.cos(a), y: r * Math.sin(a) };
+}
+
+// Keeps a rim label upright/readable regardless of which side of the
+// board it's on (a naive rotation would render the bottom-half labels
+// upside down).
+function labelAngle(a) {
+const norm = ((a % 360) + 360) % 360;
+return norm > 90 && norm < 270 ? a + 180 : a;
+}
+
+function RadialBoard({ game, movable, onTokenClick, tokens, speedMs, burst, ghosts, movers }) {
+const geo = useMemo(() => radialGeometry(game.layout.n), [game.layout.n]);
+const n = geo.n;
+const ringGlobal = [];
+for (let g = 0; g < geo.ringLen; g++) ringGlobal.push(g);
+const safeSet = geo.safe;
+const spreadFull = 360 / n; // edge-to-edge, no gap — tiles into a solid n-gon board outline
+
+return (
+<svg viewBox={boardViewBox(game.layout)} className="w-full h-full select-none block" style={{ pointerEvents: "none" }}>
+<defs>
+<radialGradient id="radialBg" cx="50%" cy="50%" r="75%">
+<stop offset="0%" stopColor="#182a4d" />
+<stop offset="100%" stopColor="#0a1425" />
+</radialGradient>
+</defs>
+<circle cx={0} cy={0} r={geo.rBase + CELL * 2.4} fill="url(#radialBg)" />
+
+{/* base wedges — solid, edge-to-edge (no angular gap), so together they
+tile into one clean n-sided board outline like a real printed board,
+each player owning exactly one edge/point of the polygon */}
+{game.layout.colors.map((color, i) => {
+const a = geo.armAngle(i);
+const p1 = polar(a - spreadFull / 2, geo.rBase);
+const p2 = polar(a + spreadFull / 2, geo.rBase);
+const p3 = polar(a, geo.wedgeApex);
+const gid = `radial-base-${color}`;
+return (
+<g key={color}>
+<defs>
+<radialGradient id={gid} cx="50%" cy="15%" r="90%">
+<stop offset="0%" stopColor={COLOR_LIGHT[color]} />
+<stop offset="100%" stopColor={COLOR_HEX[color]} />
+</radialGradient>
+</defs>
+<polygon
+points={`${p1.x},${p1.y} ${p2.x},${p2.y} ${p3.x},${p3.y}`}
+fill={`url(#${gid})`} stroke="#0a1425" strokeOpacity={0.5} strokeWidth={3}
+strokeLinejoin="round"
+/>
+</g>
+);
+})}
+
+{/* inner "box" behind each base's 4 token slots, matching the classic
+board's cream-colored token tray */}
+{game.layout.colors.map((color, i) => {
+const p = geo.baseBoxPixel(i);
+return (
+<rect key={`box-${color}`} x={p.x - CELL * 1.15} y={p.y - CELL * 1.15} width={CELL * 2.3} height={CELL * 2.3} rx={CELL * 0.4}
+fill="#fbf7ec" stroke={COLOR_HEX[color]} strokeWidth={2} opacity={0.96}
+style={{ filter: "drop-shadow(0 3px 5px rgba(0,0,0,0.25))" }} />
+);
+})}
+{game.layout.colors.map((color, i) => (
+<g key={`slots-${color}`}>
+{[0, 1, 2, 3].map((slot) => {
+const p = geo.basePixel(i, slot);
+return <circle key={slot} cx={p.x} cy={p.y} r={CELL * 0.26} fill="none" stroke={COLOR_HEX[color]} strokeWidth={2} strokeDasharray="3 4" opacity={0.35} />;
+})}
+</g>
+))}
+
+{/* player labels — angled tangent to the board's outer rim, banner-style.
+A light halo (paintOrder stroke) keeps the dark text readable no
+matter how saturated the wedge color underneath is. */}
+{game.layout.colors.map((color, i) => {
+const a = geo.armAngle(i);
+const p = geo.labelPixel(i);
+return (
+<text key={`label-${color}`} x={p.x} y={p.y} textAnchor="middle" dominantBaseline="middle"
+fontSize={CELL * 0.3} fontWeight={800} fill="#0a1425"
+stroke="#fff" strokeWidth={3} strokeOpacity={0.55} paintOrder="stroke"
+transform={`rotate(${labelAngle(a)} ${p.x} ${p.y})`}
+style={{ fontFamily: "'Baloo 2', system-ui, sans-serif" }}>
+{COLOR_NAME[color]}
+</text>
+);
+})}
+
+{/* home stretch lanes — lead INWARD from the ring to the hub (that's
+where "home"/finish is), drawn as a solid colored lane with square
+cells, mirroring the square board's colored strip */}
+{game.layout.colors.map((color, i) => {
+const outer = geo.homeCellPixel(i, 0);
+const inner = geo.homeCellPixel(i, 5);
+return (
+<g key={`home-${color}`}>
+<line x1={outer.x} y1={outer.y} x2={inner.x} y2={inner.y}
+stroke={COLOR_HEX[color]} strokeWidth={CELL * 0.6} strokeLinecap="round" />
+{Array.from({ length: 6 }).map((_, k) => {
+const p = geo.homeCellPixel(i, k);
+return (
+<rect key={k} x={p.x - CELL * 0.24} y={p.y - CELL * 0.24} width={CELL * 0.48} height={CELL * 0.48} rx={3}
+fill={COLOR_HEX[color]} stroke="#fff" strokeOpacity={0.45} strokeWidth={1} />
+);
+})}
+</g>
+);
+})}
+
+{/* ring cells — square tiles (classic-Ludo look) instead of plain dots,
+sitting directly on the background so the path reads as a string of
+tiles rather than a filled circular track. Sized to exactly match
+what the ring radius was solved for, so cells never overlap however
+many players/cells are on the board. */}
+{ringGlobal.map((g) => {
+const p = geo.ringCellPixel(g);
+const safe = safeSet.has(g);
+const half = geo.ringCellSize / 2;
+return (
+<g key={g}>
+<rect x={p.x - half} y={p.y - half} width={geo.ringCellSize} height={geo.ringCellSize} rx={Math.min(4, half)}
+fill="#fbf7ec" stroke="#d8cfb5" strokeWidth={1} />
+{safe && <Star x={p.x} y={p.y} size={Math.min(7, half * 0.9)} fill="#e8c766" />}
+</g>
+);
+})}
+
+{/* directional arrows at each arm's entry cell, showing which way
+tokens travel around the shared path — colored per that arm's color */}
+{game.layout.colors.map((color, i) => {
+const startG = i * 13;
+const a0 = geo.ringCellPixel(startG);
+const a1 = geo.ringCellPixel((startG + 1) % geo.ringLen);
+const dx = a1.x - a0.x, dy = a1.y - a0.y;
+const len = Math.hypot(dx, dy) || 1;
+const ux = dx / len, uy = dy / len;
+const midA = geo.ringAngle(startG);
+const outward = polar(midA, geo.rRing + geo.ringCellSize);
+const back = { x: outward.x - ux * CELL * 0.32, y: outward.y - uy * CELL * 0.32 };
+const fwd = { x: outward.x + ux * CELL * 0.32, y: outward.y + uy * CELL * 0.32 };
+const nx = -uy, ny = ux;
+const wing1 = { x: back.x + nx * CELL * 0.18, y: back.y + ny * CELL * 0.18 };
+const wing2 = { x: back.x - nx * CELL * 0.18, y: back.y - ny * CELL * 0.18 };
+return (
+<polygon key={`arrow-${color}`}
+points={`${fwd.x},${fwd.y} ${wing1.x},${wing1.y} ${wing2.x},${wing2.y}`}
+fill={COLOR_HEX[color]} opacity={0.85} stroke="#fff" strokeOpacity={0.4} strokeWidth={0.75} />
+);
+})}
+
+{/* hub — a rotated n-gon (echoing the board's own arm count) instead of
+a plain circle, matching the polygon board outline it sits inside */}
+{(() => {
+const hubPts = [];
+for (let i = 0; i < n; i++) hubPts.push(polar(geo.armAngle(i) - spreadFull / 2, geo.rHub));
+const points = hubPts.map((p) => `${p.x},${p.y}`).join(" ");
+return (
+<>
+<polygon points={points} fill="#151f38" stroke="#f0b429" strokeOpacity={0.5} strokeWidth={2.5} strokeLinejoin="round" />
+<circle cx={0} cy={0} r={geo.rHub * 0.5} fill="#f0b429" opacity={0.9} />
+<circle cx={0} cy={0} r={geo.rHub * 0.5} fill="none" stroke="#fff" strokeOpacity={0.4} strokeWidth={1.5} />
+</>
+);
+})()}
+
+{burst && <CaptureBurst x={burst.x} y={burst.y} />}
+
+{tokens.filter((t) => t.kind !== "finished").map((t) => (
+<TokenGlyph
+key={`${t.color}-${t.idx}`} t={t} color={t.color} size={CELL * 0.42}
+movable={movable && movable.color === t.color && movable.indices.includes(t.idx)}
+onClick={() => onTokenClick(t.idx)} speedMs={speedMs}
+/>
+))}
+
+{ghosts.map((g) => (
+<CaptureGhost key={g.id} color={g.color} x={g.x} y={g.y} size={CELL * 0.42} />
+))}
+
+{movers.map((m) => (
+<MovingToken key={m.id} color={m.color} x={m.x} y={m.y} size={CELL * 0.42} />
+))}
+</svg>
+);
+}
+
+export default function Board({ game, movableColor, movableIndices, onTokenClick, lastCapture }) {
+const allTokens = useMemo(() => buildRenderTokens(game), [game]);
+const movable = movableColor ? { color: movableColor, indices: movableIndices || [] } : null;
+const speedMs = { slow: 900, normal: 550, fast: 300 }[game.settings.animationSpeed] || 550;
+
+const [burst, setBurst] = useState(null);
+const [ghosts, setGhosts] = useState([]); // [{id, color, idx, waypoints, totalMs, x, y}]
+const [movers, setMovers] = useState([]); // [{id, color, idx, waypoints, totalMs, x, y}]
+const timersRef = useRef([]);
+const prevTokensRef = useRef(null);
+
+// Shared duration math for both directions — a bit slower per cell than
+// before (per user feedback the old timing felt rushed) and eased with
+// easeInOutQuad, so short 1–2 cell hops still feel deliberate instead of
+// snapping, while long runs stay capped so they don't drag.
+function pathDuration(waypointCount) {
+const perCellMs = speedMs / 15;
+return Math.min(1800, Math.max(480, waypointCount * perCellMs));
+}
+
+// Forward moves: diff the previous tick's token positions against the
+// new ones and, for whichever token actually advanced, run a dense
+// waypoint tween along its real path instead of letting the static
+// token's CSS transition cut a straight line across the board.
+useEffect(() => {
+const prevTokens = prevTokensRef.current;
+prevTokensRef.current = game.tokens;
+if (!prevTokens) return;
+const colorIdxOf = (c) => game.layout.colors.indexOf(c);
+const jobs = [];
+Object.entries(game.tokens).forEach(([color, arr]) => {
+const prevArr = prevTokens[color];
+if (!prevArr) return;
+arr.forEach((pos, idx) => {
+const oldPos = prevArr[idx];
+if (oldPos === undefined || oldPos === pos) return;
+if (pos === -1 || pos < oldPos) return; // sent home — the capture-ghost effect owns that animation
+const colorIdx = colorIdxOf(color);
+const waypoints = buildForwardWaypoints(game.layout, color, colorIdx, idx, oldPos, pos);
+if (waypoints.length < 1) return;
+jobs.push({
+id: `mv-${color}-${idx}-${Date.now()}`, color, idx, waypoints,
+totalMs: pathDuration(waypoints.length + 1), x: waypoints[0].x, y: waypoints[0].y,
+});
+});
+});
+if (!jobs.length) return;
+setMovers((prev) => [...prev, ...jobs]);
+const cancels = jobs.map((j) =>
+tweenAlongPath(
+[{ x: j.x, y: j.y }, ...j.waypoints],
+j.totalMs,
+(x, y) => setMovers((prev) => prev.map((m) => (m.id === j.id ? { ...m, x, y } : m))),
+() => setMovers((prev) => prev.filter((m) => m.id !== j.id))
+)
+);
+return () => cancels.forEach((cancel) => cancel());
+// eslint-disable-next-line react-hooks/exhaustive-deps
+}, [game.tokens]);
+
+useEffect(() => {
+if (!lastCapture || !lastCapture.captured?.length) return;
+const colorIdxOf = (c) => game.layout.colors.indexOf(c);
+
+// burst effect at the capture spot (using the pre-capture pixel, i.e.
+// the first waypoint of the reverse path)
+const first = lastCapture.captured[0];
+if (first && first.from != null) {
+const waypoints0 = buildCaptureWaypoints(game.layout, first.color, colorIdxOf(first.color), first.idx, first.from);
+setBurst({ x: waypoints0[0].x, y: waypoints0[0].y, key: lastCapture.at });
+const bt = setTimeout(() => setBurst(null), 550);
+timersRef.current.push(bt);
+}
+
+const newGhosts = lastCapture.captured
+.filter((c) => c.from != null)
+.map((c) => {
+const colorIdx = colorIdxOf(c.color);
+const waypoints = buildCaptureWaypoints(game.layout, c.color, colorIdx, c.idx, c.from);
+// Total run duration scales with distance (a token bumped from near
+// the finish line runs further than one bumped just past its own
+// spawn), but stays clamped so long runs don't feel sluggish and
+// short ones don't feel instant. Also respects the animation-speed
+// setting so "slow" games get a slower, more readable bump-home.
+const totalMs = pathDuration(waypoints.length);
+return {
+id: `${lastCapture.at}-${c.color}-${c.idx}`, color: c.color, idx: c.idx,
+waypoints, totalMs, x: waypoints[0].x, y: waypoints[0].y,
+};
+});
+if (!newGhosts.length) return;
+setGhosts((prev) => [...prev, ...newGhosts]);
+
+const cancels = newGhosts.map((g) =>
+tweenAlongPath(
+g.waypoints,
+g.totalMs,
+(x, y) => setGhosts((prev) => prev.map((x2) => (x2.id === g.id ? { ...x2, x, y } : x2))),
+() => setGhosts((prev) => prev.filter((x2) => x2.id !== g.id))
+)
+);
+
+return () => { cancels.forEach((cancel) => cancel()); timersRef.current.forEach(clearTimeout); timersRef.current = []; };
+// eslint-disable-next-line react-hooks/exhaustive-deps
+}, [lastCapture]);
+
+const activeGhostKeys = useMemo(() => new Set(ghosts.map((g) => `${g.color}-${g.idx}`)), [ghosts]);
+const activeMoverKeys = useMemo(() => new Set(movers.map((m) => `${m.color}-${m.idx}`)), [movers]);
+const tokens = useMemo(
+() => allTokens.filter((t) => !activeGhostKeys.has(`${t.color}-${t.idx}`) && !activeMoverKeys.has(`${t.color}-${t.idx}`)),
+[allTokens, activeGhostKeys, activeMoverKeys]
+);
+
+const Cmp = game.layout.mode === "square" ? SquareBoard : RadialBoard;
+return (
+<div className="w-full aspect-square max-w-[520px] sm:max-w-[600px] lg:max-w-[680px] mx-auto gold-border rounded-3xl p-1.5 sm:p-2 bg-[#0a1425]">
+<Cmp game={game} movable={movable} onTokenClick={onTokenClick} tokens={tokens} speedMs={speedMs} burst={burst} ghosts={ghosts} movers={movers} />
+</div>
+);
+}
+
+====================================================================
+// components\Chat.jsx
+"use client";
+import { useEffect, useRef, useState } from "react";
+
+const QUICK_EMOJI = ["👍", "😂", "🔥", "😮", "🎉", "❤️", "👏"];
+
+export default function Chat({ chatLog, sendChat, setTyping, typingUsers, username }) {
+const [text, setText] = useState("");
+const [unread, setUnread] = useState(0);
+const [open, setOpen] = useState(false);
+const bottomRef = useRef(null);
+const lastLen = useRef(0);
+
+useEffect(() => {
+if (chatLog.length > lastLen.current && !open) setUnread((u) => u + (chatLog.length - lastLen.current));
+lastLen.current = chatLog.length;
+if (open) bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+}, [chatLog, open]);
+
+function submit(e) {
+e.preventDefault();
+if (!text.trim()) return;
+sendChat(text.trim());
+setText("");
+setTyping(false);
+}
+
+const someoneTyping = Object.entries(typingUsers || {}).some(([u, v]) => v && u !== username);
+
+return (
+<div className="panel gold-border rounded-3xl overflow-hidden flex flex-col" style={{ height: open ? 380 : 56 }}>
+<button
+onClick={() => { setOpen((o) => !o); if (!open) setUnread(0); }}
+className="flex items-center justify-between px-4 py-3 shrink-0"
+>
+<span className="font-display font-extrabold" style={{ color: "var(--gold-light)" }}>💬 Chat</span>
+<div className="flex items-center gap-2">
+{unread > 0 && !open && <span className="bg-amber-400 text-ink text-[11px] font-bold rounded-full px-2 py-0.5">{unread}</span>}
+<span className="text-white/50 text-xs">{open ? "hide" : "show"}</span>
+</div>
+</button>
+{open && (
+<>
+<div className="flex-1 overflow-y-auto scrollbar-thin px-4 space-y-2 pb-2">
+{chatLog.map((m) => (
+<div key={m.id} className="text-sm">
+<span className="font-bold" style={{ color: "var(--gold-light)" }}>{m.username}:</span>{" "}
+<span className="text-white/85">{m.text}</span>
+</div>
+))}
+{chatLog.length === 0 && <p className="text-white/30 text-xs italic">No messages yet — say hi!</p>}
+<div ref={bottomRef} />
+</div>
+{someoneTyping && <p className="px-4 text-[11px] text-white/40 italic pulse-soft">someone is typing…</p>}
+<form onSubmit={submit} className="flex gap-2 p-3 border-t border-white/10">
+<input
+value={text}
+onChange={(e) => { setText(e.target.value); setTyping(true); }}
+onBlur={() => setTyping(false)}
+placeholder="Type a message…"
+className="flex-1 rounded-lg bg-white/95 text-ink text-sm px-3 py-2 font-medium outline-none"
+/>
+<button className="btn-gold rounded-lg px-3 py-2 text-sm font-bold">Send</button>
+</form>
+</>
+)}
+</div>
+);
+}
+
+export function ReactionBar({ sendReaction }) {
+return (
+<div className="flex gap-1.5 justify-center flex-wrap">
+{QUICK_EMOJI.map((e) => (
+<button key={e} onClick={() => sendReaction(e)} className="text-xl bg-white/5 hover:bg-white/15 rounded-full w-10 h-10 flex items-center justify-center transition active:scale-90">
+{e}
+</button>
+))}
+</div>
+);
+}
+
+export function ReactionFeed({ feed }) {
+return (
+<div className="pointer-events-none fixed bottom-4 right-4 flex flex-col items-end gap-1 z-50">
+{feed.map((r) => (
+<div key={r.id} className="animate-popin bg-black/50 backdrop-blur rounded-full px-3 py-1 text-sm font-semibold flex items-center gap-1.5">
+<span className="text-lg">{r.emoji}</span>
+<span className="text-white/70 text-xs">{r.username}</span>
+</div>
+))}
+</div>
+);
+}
+
+====================================================================
+// components\Dice3D.jsx
+"use client";
+import { useEffect, useMemo, useRef, useState } from "react";
+
+const PIP_LAYOUTS = {
+1: [4], 2: [0, 8], 3: [0, 4, 8], 4: [0, 2, 6, 8], 5: [0, 2, 4, 6, 8], 6: [0, 2, 3, 5, 6, 8],
+};
+function faceDefs(half) {
+return [
+{ value: 1, transform: `rotateY(0deg) translateZ(${half}px)` },
+{ value: 6, transform: `rotateY(180deg) translateZ(${half}px)` },
+{ value: 2, transform: `rotateY(90deg) translateZ(${half}px)` },
+{ value: 5, transform: `rotateY(-90deg) translateZ(${half}px)` },
+{ value: 3, transform: `rotateX(90deg) translateZ(${half}px)` },
+{ value: 4, transform: `rotateX(-90deg) translateZ(${half}px)` },
+];
+}
+const CUBE_TARGET = {
+1: { x: 0, y: 0 }, 6: { x: 0, y: 180 }, 2: { x: 0, y: 270 },
+5: { x: 0, y: 90 }, 3: { x: 270, y: 0 }, 4: { x: 90, y: 0 },
+};
+const mod360 = (n) => ((n % 360) + 360) % 360;
+
+/**
+* value: last known / server-confirmed face
+* rolling: true while we're waiting on the server to answer — during this
+*   window the cube spins continuously (fast, indefinite) instead of easing
+*   straight to a target, so the player gets instant tactile feedback the
+*   moment they tap, even on a slow connection.
+*/
+export default function Dice3D({ value, rolling, spinTick, disabled, onRoll, accent = "#F0B429", size = 72, label }) {
+const half = size / 2;
+const faces = useMemo(() => faceDefs(half), [half]);
+const [rot, setRot] = useState({ x: -18, y: -28 });
+const rotRef = useRef(rot);
+const wasRolling = useRef(false);
+
+// Fast indefinite spin while rolling=true.
+useEffect(() => {
+if (!rolling) { wasRolling.current = false; return; }
+wasRolling.current = true;
+let raf;
+let last = performance.now();
+const tick = (now) => {
+const dt = now - last; last = now;
+const cur = rotRef.current;
+const next = { x: cur.x + dt * 0.55, y: cur.y + dt * 0.85 };
+rotRef.current = next;
+setRot(next);
+raf = requestAnimationFrame(tick);
+};
+raf = requestAnimationFrame(tick);
+return () => cancelAnimationFrame(raf);
+}, [rolling]);
+
+// Once the server value lands, ease from wherever we are onto the target face.
+useEffect(() => {
+if (rolling) return;
+if (value == null) return;
+const target = CUBE_TARGET[value] || { x: 0, y: 0 };
+const cur = rotRef.current;
+const dx = mod360(target.x - mod360(cur.x));
+const dy = mod360(target.y - mod360(cur.y));
+const spinsX = wasRolling.current ? 1 : 0;
+const spinsY = wasRolling.current ? 1 : 0;
+const next = { x: cur.x + dx + spinsX * 360, y: cur.y + dy + spinsY * 360 };
+rotRef.current = next;
+setRot(next);
+// eslint-disable-next-line react-hooks/exhaustive-deps
+}, [value, rolling, spinTick]);
+
+return (
+<div className="flex flex-col items-center gap-1.5">
+<div style={{ perspective: 520 }}>
+<button
+onClick={onRoll}
+disabled={disabled}
+aria-label="Roll dice"
+className={disabled ? "" : "ring-glow rounded-2xl"}
+style={{
+all: "unset", cursor: disabled ? "not-allowed" : "pointer",
+display: "block", width: size, height: size,
+filter: disabled ? "grayscale(0.35) opacity(0.6)" : "drop-shadow(0 8px 10px rgba(0,0,0,0.4))",
+}}
+>
+<div
+style={{
+width: size, height: size, position: "relative", transformStyle: "preserve-3d",
+transform: `rotateX(${rot.x}deg) rotateY(${rot.y}deg)`,
+transition: rolling ? "none" : "transform 0.85s cubic-bezier(.2,.85,.28,1.1)",
+}}
+>
+{faces.map((f) => (
+<div
+key={f.value}
+style={{
+position: "absolute", inset: 0,
+background: "linear-gradient(155deg,#fffdf7,#eee2c4)",
+border: `2.5px solid ${accent}`, borderRadius: size * 0.24,
+display: "grid", gridTemplateColumns: "repeat(3,1fr)", gridTemplateRows: "repeat(3,1fr)",
+padding: size * 0.15, gap: 2, transform: f.transform, backfaceVisibility: "hidden",
+boxShadow: "inset 0 2px 4px rgba(0,0,0,0.18)",
+}}
+>
+{Array.from({ length: 9 }).map((_, i) => (
+<div key={i} style={{ borderRadius: "50%", background: (PIP_LAYOUTS[f.value] || []).includes(i) ? "#20242c" : "transparent" }} />
+))}
+</div>
+))}
+</div>
+</button>
+</div>
+{label && <div className="text-[11px] font-bold text-white/60 uppercase tracking-wide">{label}</div>}
+</div>
+);
+}
+
+====================================================================
+// components\HostPanel.jsx
+"use client";
+import { useState } from "react";
+import Board from "./Board.jsx";
+import { COLOR_HEX, COLOR_NAME, textOn } from "../lib/colors.js";
+
+const TOGGLES = [
+["safeZones", "Safe Zones"],
+["extraTurnOnSix", "Extra Turn on Six"],
+["threeSixRule", "Three Consecutive Six Rule"],
+["exactFinish", "Exact Finish Rule"],
+["blockades", "Blockades"],
+["autoMove", "Auto Move (no real choice)"],
+["sound", "Sound"],
+];
+
+function Toggle({ checked, onChange, label }) {
+return (
+<button
+onClick={() => onChange(!checked)}
+className="flex items-center justify-between w-full px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 transition"
+>
+<span className="text-sm font-semibold text-white/85">{label}</span>
+<span className={`w-10 h-5 rounded-full relative transition ${checked ? "bg-amber-400" : "bg-white/20"}`}>
+<span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition-all ${checked ? "left-5" : "left-0.5"}`} />
+</span>
+</button>
+);
+}
+
+export default function HostPanel({ game, session, actions, startErrors }) {
+const [guestName, setGuestName] = useState("");
+const settings = game.settings;
+const teamMode = settings.teamMode;
+
+const teamOptions = {
+"2teams": ["A", "B"],
+"3teams": ["A", "B", "C"],
+"4teams": ["A", "B", "C", "D"],
+custom: ["A", "B", "C", "D"],
+}[teamMode] || [];
+
+const assignedColors = new Set(game.players.flatMap((p) => p.colors));
+
+return (
+<div className="grid lg:grid-cols-[1fr_380px] gap-6">
+<div className="space-y-6">
+<section className="panel gold-border rounded-3xl p-3.5 sm:p-5">
+<h2 className="font-display text-xl font-extrabold mb-3" style={{ color: "var(--gold-light)" }}>Match Configuration</h2>
+
+<div className="grid sm:grid-cols-2 gap-4 mb-4">
+<div>
+<label className="text-xs uppercase tracking-wide text-white/50 font-bold">Number of Players</label>
+<div className="flex flex-wrap gap-2 mt-1.5">
+{[2, 3, 4, 5, 6, 7, 8].map((n) => (
+<button
+key={n}
+onClick={() => actions.updateSettings({ playerCount: n })}
+className={`w-9 h-9 rounded-full font-display font-bold border-2 transition ${settings.playerCount === n ? "bg-amber-400 text-ink border-amber-300" : "border-white/20 text-white/70 hover:bg-white/10"}`}
+>
+{n}
+</button>
+))}
+</div>
+</div>
+<div>
+<label className="text-xs uppercase tracking-wide text-white/50 font-bold">Game Mode</label>
+<div className="flex gap-2 mt-1.5">
+{["classic", "quick"].map((m) => (
+<button
+key={m}
+onClick={() => actions.updateSettings({ mode: m })}
+className={`px-4 py-2 rounded-xl font-bold text-sm capitalize border-2 transition ${settings.mode === m ? "bg-amber-400 text-ink border-amber-300" : "border-white/20 text-white/70 hover:bg-white/10"}`}
+>
+{m === "classic" ? "Classic" : "Quick Start"}
+</button>
+))}
+</div>
+</div>
+</div>
+
+<div className="mb-4">
+<label className="text-xs uppercase tracking-wide text-white/50 font-bold">Team Mode</label>
+<div className="flex flex-wrap gap-2 mt-1.5">
+{[["individual", "Individual"], ["2teams", "2 Teams"], ["3teams", "3 Teams"], ["4teams", "4 Teams"], ["custom", "Custom"]].map(([v, l]) => (
+<button
+key={v}
+onClick={() => actions.updateSettings({ teamMode: v })}
+className={`px-3 py-1.5 rounded-xl font-bold text-xs border-2 transition ${teamMode === v ? "bg-amber-400 text-ink border-amber-300" : "border-white/20 text-white/70 hover:bg-white/10"}`}
+>
+{l}
+</button>
+))}
+</div>
+{teamMode !== "individual" && (
+<div className="mt-2">
+<Toggle
+checked={!!settings.friendlyCapture}
+onChange={(v) => actions.updateSettings({ friendlyCapture: v })}
+label="Friendly Capture (teammates can send each other home)"
+/>
+<p className="text-[11px] text-white/40 mt-1 pl-0.5">Your team sends a rival stack home whenever you match or outnumber it on that cell — the token that just landed is never captured by its own move. Only when you're truly outnumbered does the rival stack hold and you share the space.</p>
+</div>
+)}
+</div>
+
+<div className="mb-2">
+<label className="text-xs uppercase tracking-wide text-white/50 font-bold">Turn Timer</label>
+<div className="flex gap-2 mt-1.5">
+{[0, 15, 30, 60].map((s) => (
+<button
+key={s}
+onClick={() => actions.updateSettings({ turnTimerSec: s })}
+className={`px-3 py-1.5 rounded-xl font-bold text-xs border-2 transition ${settings.turnTimerSec === s ? "bg-amber-400 text-ink border-amber-300" : "border-white/20 text-white/70 hover:bg-white/10"}`}
+>
+{s === 0 ? "Off" : `${s}s`}
+</button>
+))}
+</div>
+</div>
+
+<div className="grid sm:grid-cols-2 gap-2 mt-4">
+{TOGGLES.map(([key, label]) => (
+<Toggle key={key} checked={!!settings[key]} onChange={(v) => actions.updateSettings({ [key]: v })} label={label} />
+))}
+</div>
+</section>
+
+<section className="panel gold-border rounded-3xl p-3.5 sm:p-5">
+<div className="flex items-center justify-between mb-3">
+<h2 className="font-display text-xl font-extrabold" style={{ color: "var(--gold-light)" }}>Player Assignment</h2>
+<div className="flex gap-2">
+<input
+value={guestName} onChange={(e) => setGuestName(e.target.value)}
+placeholder="Local guest name" className="rounded-lg bg-white/95 text-ink text-sm px-2.5 py-1.5 font-semibold w-36"
+/>
+<button
+onClick={() => { actions.addLocalGuest(guestName || `Guest ${game.players.length + 1}`); setGuestName(""); }}
+className="btn-ghost rounded-lg px-3 py-1.5 text-sm font-bold"
+>+ Local Seat</button>
+</div>
+</div>
+
+<div className="space-y-2">
+{game.players.map((p) => (
+<div key={p.id} className="rounded-xl bg-white/5 p-3">
+<div className="flex items-center justify-between flex-wrap gap-2">
+<div className="flex items-center gap-2">
+<span className={`w-2 h-2 rounded-full ${p.connected ? "bg-emerald-400" : "bg-white/25"}`} />
+<span className="font-bold">{p.username}</span>
+{p.isLocal && <span className="text-[10px] uppercase font-bold bg-white/10 px-1.5 py-0.5 rounded">local</span>}
+{!p.connected && !p.isLocal && <span className="text-[10px] uppercase font-bold text-white/40">offline</span>}
+</div>
+<div className="flex items-center gap-1.5 flex-wrap">
+{p.colors.map((c) => (
+<button key={c} onClick={() => actions.assignPlayer({ targetUsername: p.username, removeColor: c })}
+style={{ background: COLOR_HEX[c], color: textOn(c) }}
+className="text-[11px] font-bold px-2 py-1 rounded-full flex items-center gap-1">
+{COLOR_NAME[c]} ✕
+</button>
+))}
+{game.layout.colors.filter((c) => !assignedColors.has(c)).map((c) => (
+<button key={c} onClick={() => actions.assignPlayer({ targetUsername: p.username, addColor: c })}
+className="text-[11px] font-bold px-2 py-1 rounded-full border-2 border-dashed opacity-80 hover:opacity-100"
+style={{ borderColor: COLOR_HEX[c], color: COLOR_HEX[c] }}>
++ {COLOR_NAME[c]}
+</button>
+))}
+</div>
+</div>
+{teamOptions.length > 0 && p.colors.length > 0 && (
+<div className="flex gap-1.5 mt-2">
+{teamOptions.map((t) => (
+<button key={t} onClick={() => actions.assignPlayer({ targetUsername: p.username, team: t })}
+className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border-2 ${p.team === t ? "bg-amber-400 text-ink border-amber-300" : "border-white/20 text-white/60"}`}>
+Team {t}
+</button>
+))}
+</div>
+)}
+</div>
+))}
+{game.players.length === 0 && <p className="text-white/40 text-sm">Waiting for players to log in…</p>}
+</div>
+</section>
+</div>
+
+<div className="space-y-6">
+<section className="panel gold-border rounded-3xl p-3.5 sm:p-5">
+<h2 className="font-display text-lg font-extrabold mb-3" style={{ color: "var(--gold-light)" }}>Board Preview</h2>
+<Board game={game} onTokenClick={() => {}} lastCapture={null} />
+</section>
+
+<section className="panel gold-border rounded-3xl p-3.5 sm:p-5">
+<h2 className="font-display text-lg font-extrabold mb-2" style={{ color: "var(--gold-light)" }}>Turn Order Preview</h2>
+<ol className="flex flex-wrap gap-2">
+{game.layout.colors.map((c, i) => (
+<li key={c} style={{ background: COLOR_HEX[c], color: textOn(c) }} className="text-xs font-bold px-2.5 py-1 rounded-full flex items-center gap-1">
+<span className="opacity-70">{i + 1}.</span> {COLOR_NAME[c]}
+</li>
+))}
+</ol>
+</section>
+
+{startErrors?.length > 0 && (
+<section className="rounded-2xl border-2 border-red-400/50 bg-red-500/10 p-4">
+<p className="font-bold text-red-300 text-sm mb-1">Can't start yet:</p>
+<ul className="list-disc list-inside text-red-200/90 text-xs space-y-0.5">
+{startErrors.map((e, i) => <li key={i}>{e}</li>)}
+</ul>
+</section>
+)}
+
+<button onClick={actions.startMatch} className="btn-gold w-full rounded-2xl py-4 font-display font-extrabold text-xl">
+Start Match
+</button>
+</div>
+</div>
+);
+}
+
+====================================================================
+// components\LoginForm.jsx
+"use client";
+import { useState } from "react";
+import { useRouter } from "next/navigation";
+
+export default function LoginForm() {
+const [username, setUsername] = useState("");
+const [password, setPassword] = useState("");
+const [error, setError] = useState("");
+const [busy, setBusy] = useState(false);
+const router = useRouter();
+
+async function submit(e) {
+e.preventDefault();
+setError("");
+setBusy(true);
+try {
+const res = await fetch("/api/login", {
+method: "POST",
+headers: { "Content-Type": "application/json" },
+body: JSON.stringify({ username: username.trim(), password }),
+});
+const data = await res.json();
+if (!data.ok) { setError(data.error || "Login failed"); setBusy(false); return; }
+router.push("/room");
+router.refresh();
+} catch {
+setError("Could not reach the server.");
+setBusy(false);
+}
+}
+
+return (
+<form onSubmit={submit} className="panel gold-border rounded-3xl p-6 space-y-4">
+<div>
+<label className="text-xs uppercase tracking-wide text-white/50 font-bold">Username</label>
+<input
+autoFocus
+value={username}
+onChange={(e) => setUsername(e.target.value)}
+className="w-full mt-1 rounded-xl bg-white/95 text-ink px-4 py-2.5 font-semibold outline-none focus:ring-2 focus:ring-yellow-400"
+placeholder="e.g. riyaz"
+/>
+</div>
+<div>
+<label className="text-xs uppercase tracking-wide text-white/50 font-bold">Password</label>
+<input
+type="password"
+value={password}
+onChange={(e) => setPassword(e.target.value)}
+className="w-full mt-1 rounded-xl bg-white/95 text-ink px-4 py-2.5 font-semibold outline-none focus:ring-2 focus:ring-yellow-400"
+placeholder="••••••"
+/>
+</div>
+{error && <p className="text-red-400 text-sm font-semibold">{error}</p>}
+<button
+disabled={busy || !username || !password}
+className="btn-gold w-full rounded-xl py-3 font-display font-extrabold text-lg"
+>
+{busy ? "Signing in…" : "Enter Table"}
+</button>
+<p className="text-center text-white/35 text-xs">Accounts are created by your host — no sign-up here.</p>
+</form>
+);
+}
+
+====================================================================
+// components\PlayerHUD.jsx
+"use client";
+import { COLOR_HEX, COLOR_NAME, textOn } from "../lib/colors.js";
+
+export default function PlayerHUD({ game, currentColor }) {
+return (
+<div className="panel gold-border rounded-3xl p-4">
+<h3 className="font-display font-extrabold mb-2 text-sm" style={{ color: "var(--gold-light)" }}>Players</h3>
+<div className="space-y-1.5">
+{game.players.filter((p) => p.colors.length > 0).map((p) => (
+<div key={p.id} className="flex items-center justify-between rounded-xl px-2.5 py-1.5 bg-white/5">
+<div className="flex items-center gap-2 min-w-0">
+<span className={`w-2 h-2 rounded-full shrink-0 ${p.connected ? "bg-emerald-400" : "bg-white/25"}`} />
+<span className="font-semibold text-sm truncate">{p.username}</span>
+{p.team && <span className="text-[10px] text-white/40 font-bold">·{p.team}</span>}
+</div>
+<div className="flex gap-1 shrink-0">
+{p.colors.map((c) => (
+<span
+key={c}
+style={{ background: COLOR_HEX[c], color: textOn(c) }}
+className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${c === currentColor ? "ring-2 ring-white" : ""}`}
+>
+{COLOR_NAME[c]}
+</span>
+))}
+</div>
+</div>
+))}
+</div>
+</div>
+);
+}
+
+====================================================================
+// components\TopBar.jsx
+"use client";
+import { useRouter } from "next/navigation";
+
+export default function TopBar({ session, connected, onEndGame }) {
+const router = useRouter();
+async function logout() {
+await fetch("/api/logout", { method: "POST" });
+router.push("/login");
+router.refresh();
+}
+function handleEndGame() {
+if (window.confirm("End the game for everyone and reset the table? This clears all players, teams, and chat.")) {
+onEndGame();
+}
+}
+return (
+<div className="flex flex-wrap items-center justify-between gap-y-2 gap-x-3 mb-4 sm:mb-6">
+<div className="flex items-center gap-2">
+<span className="text-xl sm:text-2xl">🎲</span>
+<h1 className="font-display text-base sm:text-xl font-extrabold text-outline whitespace-nowrap" style={{ color: "var(--gold-light)" }}>PRIVATE LUDO</h1>
+</div>
+<div className="flex items-center gap-2 sm:gap-3 flex-wrap justify-end">
+<span className={`text-[11px] sm:text-xs font-bold px-2 sm:px-2.5 py-1 rounded-full whitespace-nowrap ${connected ? "bg-emerald-500/20 text-emerald-300" : "bg-red-500/20 text-red-300"}`}>
+{connected ? "● online" : "○ offline"}
+</span>
+<span className="text-sm font-semibold text-white/70 hidden md:inline">
+{session.username}{session.isHost ? " (host)" : ""}
+</span>
+{session.isHost && onEndGame && (
+<button onClick={handleEndGame} className="btn-ghost rounded-lg px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold text-red-300 border border-red-400/30 whitespace-nowrap">End Game</button>
+)}
+<button onClick={logout} className="btn-ghost rounded-lg px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold whitespace-nowrap">Log out</button>
+</div>
+</div>
+);
+}
+
+====================================================================
+// components\VictoryScreen.jsx
+"use client";
+import { COLOR_HEX, COLOR_NAME, textOn } from "../lib/colors.js";
+
+export default function VictoryScreen({ game, session, onPlayAgain, onBackToConfig }) {
+const winnerColor = game.winners[0];
+const winnerPlayer = game.players.find((p) => p.colors.includes(winnerColor));
+const team = game.winningTeam || winnerPlayer?.team;
+const durationMs = Date.now() - game.createdAt;
+const mins = Math.floor(durationMs / 60000);
+const secs = Math.floor((durationMs % 60000) / 1000);
+
+return (
+<div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center z-50 px-4">
+<div className="panel gold-border rounded-3xl p-8 max-w-md w-full text-center animate-popin">
+<div className="text-6xl mb-3">🏆</div>
+<h2 className="font-display text-3xl font-extrabold text-outline mb-1" style={{ color: "var(--gold-light)" }}>Victory!</h2>
+{winnerColor && (
+<p className="mb-1">
+<span style={{ background: COLOR_HEX[winnerColor], color: textOn(winnerColor) }} className="font-bold px-3 py-1 rounded-full inline-block">
+{COLOR_NAME[winnerColor]}{winnerPlayer ? ` · ${winnerPlayer.username}` : ""}
+</span>
+</p>
+)}
+{team && <p className="text-white/60 text-sm mb-2">Team {team} wins!</p>}
+<p className="text-white/50 text-sm mb-6">Match duration: {mins}m {secs}s</p>
+<div className="flex gap-3">
+{session?.isHost && (
+<button onClick={onPlayAgain} className="btn-gold flex-1 rounded-xl py-3 font-display font-bold">Play Again</button>
+)}
+<button onClick={onBackToConfig} className="btn-ghost flex-1 rounded-xl py-3 font-display font-bold">Back to Lobby</button>
+</div>
+</div>
+</div>
+);
+}
+
+====================================================================
+// components\WaitingRoomView.jsx
+"use client";
+import Board from "./Board.jsx";
+import { COLOR_HEX, COLOR_NAME, textOn } from "../lib/colors.js";
+
+export default function WaitingRoomView({ game }) {
+return (
+<div className="grid lg:grid-cols-[1fr_360px] gap-6">
+<section className="panel gold-border rounded-3xl p-5">
+<h2 className="font-display text-lg font-extrabold mb-3" style={{ color: "var(--gold-light)" }}>Board Preview</h2>
+<Board game={game} onTokenClick={() => {}} lastCapture={null} />
+</section>
+<div className="space-y-6">
+<section className="panel gold-border rounded-3xl p-5 text-center">
+<div className="text-4xl mb-2 pulse-soft">⏳</div>
+<p className="font-display font-extrabold text-lg">Waiting for the host…</p>
+<p className="text-white/50 text-sm mt-1">They're setting up the table. Sit tight — grab a seat below.</p>
+</section>
+<section className="panel gold-border rounded-3xl p-5">
+<h3 className="font-display font-extrabold mb-2" style={{ color: "var(--gold-light)" }}>Players</h3>
+<div className="space-y-2">
+{game.players.map((p) => (
+<div key={p.id} className="flex items-center justify-between bg-white/5 rounded-xl px-3 py-2">
+<div className="flex items-center gap-2">
+<span className={`w-2 h-2 rounded-full ${p.connected ? "bg-emerald-400" : "bg-white/25"}`} />
+<span className="font-semibold text-sm">{p.username}</span>
+</div>
+<div className="flex gap-1">
+{p.colors.map((c) => (
+<span key={c} style={{ background: COLOR_HEX[c], color: textOn(c) }} className="text-[10px] font-bold px-2 py-0.5 rounded-full">
+{COLOR_NAME[c]}{p.team ? ` · ${p.team}` : ""}
+</span>
+))}
+</div>
+</div>
+))}
+</div>
+</section>
+</div>
+</div>
+);
+}
+
+====================================================================
+// config\users.js
+// Predefined username/password list the host maintains. No registration,
+// no password reset — intentionally simple per the SRS.
+//
+// ⚠️ Edit this list before deploying to your group of friends.
+export const USERS = [
+{ username: "riyaz", password: "123456" },
+{ username: "rahul", password: "123456" },
+{ username: "aman", password: "123456" },
+{ username: "priya", password: "123456" },
+{ username: "sara", password: "123456" },
+{ username: "vikram", password: "123456" },
+{ username: "neha", password: "123456" },
+{ username: "kabir", password: "123456" },
+{ username: "host", password: "admin123" },
+];
+
+// The very first entry in the list (or the user named below) is treated as
+// the host — the only player who sees the Host Control Panel.
+export const HOST_USERNAME = "host";
+
+export function verifyUser(username, password) {
+return USERS.some((u) => u.username === username && u.password === password);
+}
+
+export function isHost(username) {
+return username === HOST_USERNAME;
+}
+
+====================================================================
+// hooks\useSocket.js
+"use client";
+import { useEffect, useRef, useState, useCallback } from "react";
+import { io } from "socket.io-client";
+
+export function useSocket() {
+const socketRef = useRef(null);
+const [game, setGame] = useState(null);
+const [session, setSession] = useState(null);
+const [connected, setConnected] = useState(false);
+const [diceEvent, setDiceEvent] = useState(null);
+const [chatLog, setChatLog] = useState([]);
+const [reactionFeed, setReactionFeed] = useState([]);
+const [startErrors, setStartErrors] = useState([]);
+const [typingUsers, setTypingUsers] = useState({});
+
+useEffect(() => {
+const socket = io({ path: "/socket.io" });
+socketRef.current = socket;
+
+socket.on("connect", () => setConnected(true));
+socket.on("disconnect", () => setConnected(false));
+socket.on("session", (s) => setSession(s));
+socket.on("state", (g) => { setGame(g); setChatLog(g.chat || []); });
+socket.on("dice:rolled", (evt) => setDiceEvent({ ...evt, t: Date.now() }));
+socket.on("chat:message", (m) => setChatLog((prev) => [...prev, m]));
+socket.on("reaction:show", (r) => {
+setReactionFeed((prev) => [...prev, r]);
+setTimeout(() => setReactionFeed((prev) => prev.filter((x) => x.id !== r.id)), 2200);
+});
+socket.on("host:startError", (errs) => setStartErrors(errs));
+socket.on("chat:typing", ({ username, isTyping }) => {
+setTypingUsers((prev) => ({ ...prev, [username]: isTyping }));
+});
+
+return () => socket.disconnect();
+}, []);
+
+const emit = useCallback((event, payload) => socketRef.current?.emit(event, payload), []);
+
+return {
+connected, session, game, diceEvent, chatLog, reactionFeed, startErrors, typingUsers,
+updateSettings: (s) => emit("host:updateSettings", s),
+assignPlayer: (payload) => emit("host:assignPlayer", payload),
+addLocalGuest: (name) => emit("host:addLocalGuest", { name }),
+startMatch: () => { setStartErrors([]); emit("host:start"); },
+playAgain: () => emit("host:playAgain"),
+endGame: () => emit("host:endGame"),
+rollDice: () => emit("game:rollDice"),
+moveToken: (tokenIdx) => emit("game:moveToken", { tokenIdx }),
+sendChat: (text) => emit("chat:send", text),
+setTyping: (isTyping) => emit("chat:typing", isTyping),
+sendReaction: (emoji) => emit("reaction:send", emoji),
+};
+}
+
+====================================================================
+// jsconfig.json
+{
+"compilerOptions": {
+"baseUrl": ".",
+"paths": { "@/*": ["./*"] }
+}
+}
+
+====================================================================
+// lib\auth.js
+export const SESSION_COOKIE = "ludo_user";
+
+export function parseCookies(cookieHeader = "") {
+const out = {};
+cookieHeader.split(";").forEach((pair) => {
+const idx = pair.indexOf("=");
+if (idx === -1) return;
+const k = pair.slice(0, idx).trim();
+const v = decodeURIComponent(pair.slice(idx + 1).trim());
+if (k) out[k] = v;
+});
+return out;
+}
+
+export function usernameFromCookieHeader(cookieHeader) {
+const cookies = parseCookies(cookieHeader || "");
+return cookies[SESSION_COOKIE] || null;
+}
+
+====================================================================
+// lib\boardGeometry.js
+import {
+CELL, SQUARE_PATH, SQUARE_HOME_COLS, SQUARE_QUAD, SQUARE_BASE_SLOTS, SQUARE_ARM_INDEX,
+radialGeometry,
+} from "./gameEngine.js";
+
+export const SQUARE_BOARD_SIZE = CELL * 15;
+
+export function squareCellPixel(r, c) {
+return { x: (c + 0.5) * CELL, y: (r + 0.5) * CELL };
+}
+
+function squareTokenPoint(color, pos, ringLen) {
+const homeStart = ringLen - 1;
+const finished = ringLen + 5;
+if (pos === -1) {
+const q = SQUARE_QUAD[color];
+return { kind: "base", r: 0, c: 0, x: 0, y: 0, quad: q };
+}
+if (pos >= homeStart && pos < finished) {
+const k = pos - homeStart;
+const [r, c] = SQUARE_HOME_COLS[color][k];
+const p = squareCellPixel(r, c);
+return { kind: "home", ...p };
+}
+if (pos === finished) {
+const [r, c] = SQUARE_HOME_COLS[color][5];
+const p = squareCellPixel(r, c);
+return { kind: "finished", ...p };
+}
+const g = (SQUARE_ARM_INDEX[color] * 13 + pos) % 52;
+const [r, c] = SQUARE_PATH[g];
+const p = squareCellPixel(r, c);
+return { kind: "ring", ...p };
+}
+
+function radialTokenPoint(geo, color, colorIdx, pos, ringLen) {
+const homeStart = ringLen - 1;
+const finished = ringLen + 5;
+if (pos === -1) return { kind: "base" };
+if (pos >= homeStart && pos < finished) {
+const k = pos - homeStart;
+const p = geo.homeCellPixel(colorIdx, k);
+return { kind: "home", ...p };
+}
+if (pos === finished) {
+const p = geo.homeCellPixel(colorIdx, 5.6);
+return { kind: "finished", ...p };
+}
+const g = (colorIdx * 13 + pos) % geo.ringLen;
+const p = geo.ringCellPixel(g);
+return { kind: "ring", ...p };
+}
+
+// Groups multiple tokens that render on the exact same cell and nudges them
+// apart in a tiny cluster so none are fully hidden.
+function clusterOffset(i, total, spread) {
+if (total <= 1) return { dx: 0, dy: 0 };
+const layouts = {
+2: [[-1, 0], [1, 0]],
+3: [[-1, -1], [1, -1], [0, 1]],
+4: [[-1, -1], [1, -1], [-1, 1], [1, 1]],
+};
+const arr = layouts[Math.min(total, 4)] || layouts[4];
+const [ox, oy] = arr[i % arr.length];
+return { dx: ox * spread, dy: oy * spread };
+}
+
+/**
+* Returns a flat list of render-ready tokens:
+* { color, idx, x, y, kind, isBase, basePixel? }
+* for the given game + layout (mode-aware).
+*/
+export function buildRenderTokens(game) {
+const { layout, tokens } = game;
+const ringLen = layout.ringLen;
+const geo = layout.mode === "radial" ? radialGeometry(layout.n) : null;
+
+// group tokens sharing a rendered cell (excluding base, which has its own slots)
+const groups = new Map();
+const raw = [];
+layout.colors.forEach((color, colorIdx) => {
+(tokens[color] || []).forEach((pos, idx) => {
+const pt = layout.mode === "square"
+? squareTokenPoint(color, pos, ringLen)
+: radialTokenPoint(geo, color, colorIdx, pos, ringLen);
+raw.push({ color, colorIdx, idx, pos, ...pt });
+});
+});
+
+raw.forEach((t) => {
+if (t.kind === "base") return;
+const key = `${Math.round(t.x)}:${Math.round(t.y)}`;
+if (!groups.has(key)) groups.set(key, []);
+groups.get(key).push(t);
+});
+
+const spread = layout.mode === "square" ? CELL * 0.19 : CELL * 0.16;
+groups.forEach((arr) => {
+arr.forEach((t, i) => {
+const { dx, dy } = clusterOffset(i, arr.length, spread);
+t.x += dx; t.y += dy;
+t.stackIndex = i; t.stackTotal = arr.length;
+});
+});
+
+raw.forEach((t) => {
+if (t.kind === "base") {
+if (layout.mode === "square") {
+const q = SQUARE_QUAD[t.color];
+const [r, c] = SQUARE_BASE_SLOTS[t.idx];
+const p = squareCellPixel(q.r + r, q.c + c);
+t.x = p.x; t.y = p.y;
+} else {
+const p = geo.basePixel(t.colorIdx, t.idx);
+t.x = p.x; t.y = p.y;
+}
+}
+});
+
+return raw;
+}
+
+export function boardViewBox(layout) {
+if (layout.mode === "square") return `0 0 ${SQUARE_BOARD_SIZE} ${SQUARE_BOARD_SIZE}`;
+const geo = radialGeometry(layout.n);
+const R = geo.rBase + CELL * 2.6;
+return `${-R} ${-R} ${R * 2} ${R * 2}`;
+}
+
+// Resolves the pixel position for one specific token (color + tokenIdx) at
+// an arbitrary abstract position, including base (-1) which needs the
+// token's own base slot rather than a generic "kind: base" placeholder.
+// Used both by buildRenderTokens indirectly and directly by the capture
+// reverse-path animation, which needs to sample many intermediate
+// positions that were never part of the "current" game state.
+export function pointForToken(layout, color, colorIdx, tokenIdx, pos, geo) {
+if (pos === -1) {
+if (layout.mode === "square") {
+const q = SQUARE_QUAD[color];
+const [r, c] = SQUARE_BASE_SLOTS[tokenIdx];
+return squareCellPixel(q.r + r, q.c + c);
+}
+return geo.basePixel(colorIdx, tokenIdx);
+}
+const pt = layout.mode === "square"
+? squareTokenPoint(color, pos, layout.ringLen)
+: radialTokenPoint(geo, color, colorIdx, pos, layout.ringLen);
+return { x: pt.x, y: pt.y };
+}
+
+// Builds a short list of waypoints (pixel coords) tracing a captured
+// token's path backward from where it was hit to its own base — used to
+// animate the classic "bumped back home along the path" effect instead of
+// teleporting/lerping straight across the board.
+export function buildCaptureWaypoints(layout, color, colorIdx, tokenIdx, fromPos) {
+const geo = layout.mode === "radial" ? radialGeometry(layout.n) : null;
+// One waypoint per cell (no striding) so the reverse-run tween below has a
+// dense polyline to interpolate along — this is what makes the bump-home
+// animation read as a smooth run instead of a series of jumps.
+const positions = [];
+for (let p = fromPos; p > 0; p--) positions.push(p);
+positions.push(0);
+positions.push(-1);
+return positions.map((p) => ({ pos: p, ...pointForToken(layout, color, colorIdx, tokenIdx, p, geo) }));
+}
+
+// Same idea, forward direction: traces every cell between a token's old
+// position and its new one after a normal move, so a roll of 6 visibly
+// runs along the actual path instead of cutting a straight line across
+// the board between the two endpoints.
+export function buildForwardWaypoints(layout, color, colorIdx, tokenIdx, fromPos, toPos) {
+const geo = layout.mode === "radial" ? radialGeometry(layout.n) : null;
+const start = fromPos === -1 ? 0 : fromPos + 1;
+const positions = [];
+for (let p = start; p <= toPos; p++) positions.push(p);
+if (!positions.length) positions.push(toPos);
+return positions.map((p) => ({ pos: p, ...pointForToken(layout, color, colorIdx, tokenIdx, p, geo) }));
+}
+
+====================================================================
+// lib\colors.js
+export const COLOR_HEX = {
+red: "#e6483a", green: "#26a65b", yellow: "#f0b429", blue: "#2f7bd6",
+orange: "#f2782f", purple: "#8b5cf6", teal: "#14b8a6", pink: "#ec4899",
+};
+export const COLOR_LIGHT = {
+red: "#ff9a8f", green: "#8fe3b3", yellow: "#ffe08a", blue: "#a9c9f5",
+orange: "#ffbb8a", purple: "#c7b3fb", teal: "#8fe9dd", pink: "#f9a8d4",
+};
+export const COLOR_DARK = {
+red: "#8f1f16", green: "#0f5c33", yellow: "#a66d05", blue: "#0f3f7a",
+orange: "#973c0c", purple: "#4c2c9c", teal: "#0b6e63", pink: "#9c1c5c",
+};
+export const COLOR_NAME = {
+red: "Red", green: "Green", yellow: "Yellow", blue: "Blue",
+orange: "Orange", purple: "Purple", teal: "Teal", pink: "Pink",
+};
+export function textOn(color) {
+return ["yellow", "teal"].includes(color) ? "#2a1a02" : "#ffffff";
+}
+
+====================================================================
+// lib\gameEngine.js
+// ============================================================================
+// Server-authoritative Ludo engine. Pure functions + constants only — no
+// React, no I/O — so the exact same module runs on the Socket.IO server
+// (source of truth) and in the browser (for pixel-perfect rendering).
+//
+// Positions use one universal convention regardless of player count:
+//   -1                    token sitting in base (not yet out)
+//    0 .. ringLen-2       token is somewhere on the shared ring
+//    ringLen-1 .. ringLen+4   token is in its own 6-cell home stretch
+//    ringLen+5            token has finished
+// Every color's ring has exactly 13 cells (matching classic Ludo), so
+// ringLen = 13 * armCount. This keeps gameplay feel identical to classic
+// Ludo no matter how many arms the generated board has.
+// ============================================================================
+
+export const CELL = 40;
+
+// ---------------------------------------------------------------------------
+// 1) SQUARE (classic) board — used for 2, 3, 4 players. Cross-shaped 15x15
+//    grid, geometry is fixed/classic so it matches traditional Ludo exactly.
+// ---------------------------------------------------------------------------
+export const SQUARE_PATH = [
+[6, 1], [6, 2], [6, 3], [6, 4], [6, 5],
+[5, 6], [4, 6], [3, 6], [2, 6], [1, 6], [0, 6],
+[0, 7],
+[0, 8], [1, 8], [2, 8], [3, 8], [4, 8], [5, 8],
+[6, 9], [6, 10], [6, 11], [6, 12], [6, 13], [6, 14],
+[7, 14],
+[8, 14], [8, 13], [8, 12], [8, 11], [8, 10], [8, 9],
+[9, 8], [10, 8], [11, 8], [12, 8], [13, 8], [14, 8],
+[14, 7],
+[14, 6], [13, 6], [12, 6], [11, 6], [10, 6], [9, 6],
+[8, 5], [8, 4], [8, 3], [8, 2], [8, 1], [8, 0],
+[7, 0],
+[6, 0],
+];
+export const SQUARE_ARM_INDEX = { red: 0, green: 1, yellow: 2, blue: 3 };
+export const SQUARE_HOME_COLS = {
+red: [[7, 1], [7, 2], [7, 3], [7, 4], [7, 5], [7, 6]],
+green: [[1, 7], [2, 7], [3, 7], [4, 7], [5, 7], [6, 7]],
+yellow: [[7, 13], [7, 12], [7, 11], [7, 10], [7, 9], [7, 8]],
+blue: [[13, 7], [12, 7], [11, 7], [10, 7], [9, 7], [8, 7]],
+};
+export const SQUARE_QUAD = {
+red: { r: 0, c: 0 },
+green: { r: 0, c: 9 },
+yellow: { r: 9, c: 9 },
+blue: { r: 9, c: 0 },
+};
+export const SQUARE_BASE_SLOTS = [[1.5, 1.5], [1.5, 3.5], [3.5, 1.5], [3.5, 3.5]];
+
+function squareColorsForCount(n) {
+if (n === 2) return ["red", "yellow"]; // diagonal opposite
+if (n === 3) return ["red", "green", "yellow"];
+return ["red", "green", "yellow", "blue"];
+}
+
+// ---------------------------------------------------------------------------
+// 2) RADIAL (dynamic) board — generated procedurally for 5, 6, 7, 8 players.
+//    N arms spaced evenly around a hub. Nothing here is hardcoded per-N: the
+//    positions of every ring cell, home column and base slot are computed
+//    from `n` at call time.
+// ---------------------------------------------------------------------------
+export const RADIAL_COLOR_ORDER = ["red", "green", "orange", "blue", "yellow", "purple", "teal", "pink"];
+
+function radialColorsForCount(n) {
+return RADIAL_COLOR_ORDER.slice(0, n);
+}
+
+const RING_CELLS_PER_ARM = 13;
+
+export function radialGeometry(n, cellSize = CELL) {
+const colors = radialColorsForCount(n);
+const ringLen = RING_CELLS_PER_ARM * n;
+const armAngle = (armIdx) => (armIdx * 360) / n; // degrees, 0 = north, clockwise
+// Middle of each arm's 13 ring cells sits on that arm's spoke.
+const ringAngle = (globalIdx) => {
+const arm = Math.floor(globalIdx / RING_CELLS_PER_ARM);
+const local = globalIdx % RING_CELLS_PER_ARM;
+const spoke = armAngle(arm);
+const spread = 360 / n - 8; // degrees of arc this arm's ring segment spans
+const t = local / (RING_CELLS_PER_ARM - 1); // 0..1
+return spoke - spread / 2 + t * spread;
+};
+
+// Radii, smallest to largest. "Home" (the finish target) is the hub at
+// the very center — same as the little colored triangle in the middle of
+// a classic square board. A token's home *stretch* is therefore a lane
+// leading INWARD from the ring toward the hub, not outward toward the
+// player's own base (that was backwards before, and produced a
+// pinwheel/ninja-star look instead of a real board).
+const rHub = cellSize * 1.4;
+// The ring's radius MUST grow with the number of cells on it (ringLen
+// scales with n), or cells packed onto a fixed-size circle overlap —
+// worse the more players join. Solve for the radius whose circumference
+// comfortably fits every cell at a fixed, always-readable cell size.
+const ringCellSize = cellSize * 0.42;
+const ringCellGap = 1.22; // >1 leaves a visible seam between adjacent cells
+const rRingMin = (ringLen * ringCellSize * ringCellGap) / (2 * Math.PI);
+const rRing = Math.max(rHub + cellSize * 1.7, rRingMin); // the shared path track
+const ringBandWidth = cellSize * 1.25;
+const homeOuter = rRing;                  // touches the ring exactly — no visible gap
+const homeInner = rHub + cellSize * 0.35; // home column cell nearest the hub (k=5, about to finish)
+// The wedge tip deliberately sits slightly INSIDE the ring radius (not
+// past it) so the colored base visibly runs under/into the path cells
+// with zero gap, instead of stopping short and leaving empty board
+// showing between the wedge and the ring.
+const wedgeApex = rRing - cellSize * 0.3;
+const rBase = wedgeApex + cellSize * 4.6;  // outer, WIDE edge of the base wedge (the rim)
+const baseSlotRadius = rBase - cellSize * 2.5;
+
+const toXY = (angleDeg, r) => {
+const a = ((angleDeg - 90) * Math.PI) / 180;
+return { x: r * Math.cos(a), y: r * Math.sin(a) };
+};
+
+const ringCellPixel = (globalIdx) => toXY(ringAngle(globalIdx), rRing);
+const homeCellPixel = (colorIdx, k) => {
+const a = armAngle(colorIdx);
+const r = homeOuter + (Math.min(k, 5) / 5) * (homeInner - homeOuter);
+return toXY(a, r);
+};
+const basePixel = (colorIdx, tokenIdx) => {
+const a = armAngle(colorIdx);
+const spreadAtRim = 360 / n - 12;
+// Same 2x2 layout convention as the classic board's four base slots.
+const angOffsets = [-1, 1, -1, 1];
+const radOffsets = [-1, -1, 1, 1];
+const angJitter = Math.min(spreadAtRim * 0.17, 9);
+const radJitter = cellSize * 0.5;
+return toXY(a + angOffsets[tokenIdx] * angJitter, baseSlotRadius + radOffsets[tokenIdx] * radJitter);
+};
+// Wide at the rim (rBase), narrowing to a point where it meets the ring
+// (wedgeApex) — a proper pie-slice base, not a spike pointing outward.
+const armTrianglePoints = (colorIdx) => {
+const a = armAngle(colorIdx);
+const spread = 360 / n;
+const p1 = toXY(a - spread / 2, rBase);
+const p2 = toXY(a + spread / 2, rBase);
+const p3 = toXY(a, wedgeApex);
+return [p1, p2, p3];
+};
+const baseBoxPixel = (colorIdx) => toXY(armAngle(colorIdx), baseSlotRadius);
+// Sits INSIDE the wedge, just inboard of the rim — not past the board's
+// outer edge (that previously placed the label on the dark background
+// in dark text, making it invisible).
+const labelPixel = (colorIdx) => toXY(armAngle(colorIdx), rBase - cellSize * 0.6);
+
+
+const safe = new Set();
+for (let i = 0; i < n; i++) {
+safe.add(i * RING_CELLS_PER_ARM);
+safe.add(i * RING_CELLS_PER_ARM + 8);
+}
+
+return {
+mode: "radial",
+n, colors, ringLen, rHub, rRing, ringBandWidth, ringCellSize, wedgeApex, rBase, baseSlotRadius, cellSize,
+armAngle, ringAngle, ringCellPixel, homeCellPixel, basePixel, armTrianglePoints, baseBoxPixel, labelPixel,
+safe,
+};
+}
+
+// ---------------------------------------------------------------------------
+// 3) Unified layout resolver
+// ---------------------------------------------------------------------------
+export function getColorsForCount(n) {
+return n <= 4 ? squareColorsForCount(n) : radialColorsForCount(n);
+}
+
+export function buildLayout(playerCount, colorOverride) {
+const n = Math.max(2, Math.min(8, playerCount || 4));
+if (n <= 4) {
+const colors = colorOverride && colorOverride.length ? colorOverride : squareColorsForCount(n);
+const ringLen = 52;
+const startOffset = {};
+colors.forEach((c) => { startOffset[c] = SQUARE_ARM_INDEX[c] * 13; });
+const safe = new Set([0, 8, 13, 21, 26, 34, 39, 47]);
+return { mode: "square", n, colors, ringLen, startOffset, safe };
+}
+const colors = colorOverride && colorOverride.length ? colorOverride : radialColorsForCount(n);
+const ringLen = RING_CELLS_PER_ARM * n;
+const startOffset = {};
+colors.forEach((c, i) => { startOffset[c] = i * RING_CELLS_PER_ARM; });
+const geo = radialGeometry(n);
+return { mode: "radial", n, colors, ringLen, startOffset, safe: geo.safe, geo };
+}
+
+// ---------------------------------------------------------------------------
+// 4) Game-state helpers
+// ---------------------------------------------------------------------------
+export const DEFAULT_SETTINGS = {
+playerCount: 4,
+mode: "classic",            // "classic" | "quick"
+teamMode: "individual",     // "individual" | "2teams" | "3teams" | "4teams" | "custom"
+turnTimerSec: 0,             // 0 = off
+safeZones: true,
+extraTurnOnSix: true,
+threeSixRule: true,
+exactFinish: true,
+blockades: true,
+friendlyCapture: false,   // when in a team mode, can teammates capture each other?
+autoMove: true,
+sound: true,
+animationSpeed: "normal",
+};
+
+export function emptyTokens(colors, mode) {
+const t = {};
+colors.forEach((c) => {
+t[c] = mode === "quick" ? [0, -1, -1, -1] : [-1, -1, -1, -1];
+});
+return t;
+}
+
+export function createGame(settings) {
+const s = { ...DEFAULT_SETTINGS, ...settings };
+const layout = buildLayout(s.playerCount, s.colorOrder);
+return {
+status: "configuring", // configuring -> playing -> finished
+settings: s,
+layout: { mode: layout.mode, n: layout.n, colors: layout.colors, ringLen: layout.ringLen, startOffset: layout.startOffset },
+players: [],            // { id, username, seat, colors:[...], team, isLocal, connected, socketId }
+tokens: emptyTokens(layout.colors, s.mode),
+turn: {
+order: layout.colors.slice(),
+colorIndex: 0,
+consecutiveSixes: 0,
+rolled: null,
+movable: [],
+awaitingMove: false,
+seq: 0, // bumped on every roll; lets deferred timers detect staleness
+},
+chat: [],
+reactions: [],
+winners: [],
+winningTeam: null,
+lastCapture: null,
+createdAt: Date.now(),
+};
+}
+
+export function currentColor(game) {
+return game.turn.order[game.turn.colorIndex];
+}
+
+export function globalRingIndex(game, color, pos) {
+const off = game.layout.startOffset[color];
+return (off + pos) % game.layout.ringLen;
+}
+
+export function isSafeCell(game, globalIdx) {
+if (!game.settings.safeZones) return false;
+// safe cells recompute the same way buildLayout does
+const ringLen = game.layout.ringLen;
+const armLen = 13;
+const local = globalIdx % armLen;
+return local === 0 || local === 8;
+}
+
+export function rollDiceValue() {
+return 1 + Math.floor(Math.random() * 6);
+}
+
+// Which of this color's tokens can legally move with the given roll?
+export function computeMovable(game, color, roll) {
+const ringLen = game.layout.ringLen;
+const homeStart = ringLen - 1;
+const finished = ringLen + 5;
+const tokens = game.tokens[color];
+const movable = [];
+tokens.forEach((pos, idx) => {
+if (pos === finished) return; // already home
+if (pos === -1) {
+if (roll === 6) movable.push(idx);
+return;
+}
+const next = pos + roll;
+if (next > finished) return; // overshoot past finish
+if (game.settings.exactFinish && next > finished) return;
+if (game.settings.blockades) {
+// can't land on / pass through a cell fully blocked by two-or-more
+// enemy tokens stacked together (classic blockade rule), checked at
+// landing cell only for simplicity + speed. Teammates never blockade
+// each other — a shared team should be able to move freely past its
+// own stacked tokens.
+const movingTeam = teamOf(game, color);
+if (next <= homeStart - 1) {
+const g = globalRingIndex(game, color, next);
+const blocked = Object.entries(game.tokens).some(([c, arr]) => {
+if (c === color) return false;
+if (movingTeam != null && teamOf(game, c) === movingTeam) return false;
+const count = arr.filter((p) => p >= 0 && p <= homeStart - 1 && globalRingIndex(game, c, p) === g).length;
+return count >= 2;
+});
+if (blocked) return;
+}
+}
+movable.push(idx);
+});
+return movable;
+}
+
+// True when every currently-movable token would produce the exact same
+// outcome — either they're all still sitting in base (any one exiting is
+// identical) or they're all stacked on the same board cell. In either
+// case asking the player to pick is pointless, so autoMove can resolve
+// it without waiting for a click.
+export function allMovesEquivalent(game, color, movable) {
+if (movable.length <= 1) return true;
+const positions = movable.map((idx) => game.tokens[color][idx]);
+if (positions.every((p) => p === -1)) return true;
+return positions.every((p) => p === positions[0]);
+}
+
+// Apply a move for tokenIdx of `color` using the already-rolled value.
+// Returns { tokens, captured: [{color, idx}], finished:boolean, extraTurn:boolean }
+export function applyMove(game, color, tokenIdx, roll) {
+const ringLen = game.layout.ringLen;
+const homeStart = ringLen - 1;
+const finished = ringLen + 5;
+const tokens = JSON.parse(JSON.stringify(game.tokens));
+const pos = tokens[color][tokenIdx];
+// Defensive bounds-check (belt & suspenders on top of computeMovable's
+// filtering): never let a token's position exceed `finished`, and never
+// move a token that's already finished. Protects against any caller bug
+// or duplicate/racing move application ever corrupting position state.
+if (pos === finished) return { tokens, captured: [], justFinished: false };
+let next = pos === -1 ? 0 : pos + roll;
+if (next > finished) next = finished;
+tokens[color][tokenIdx] = next;
+
+const captured = [];
+if (next <= homeStart - 1) {
+const g = globalRingIndex(game, color, next);
+const landedSafe = isSafeCell(game, g);
+if (!landedSafe) {
+const movingTeam = teamOf(game, color);
+const isTeammate = (c) => movingTeam != null && c !== color && teamOf(game, c) === movingTeam;
+
+// snapshot of who's on this cell right now — `tokens[color][tokenIdx]`
+// above already reflects the mover's own arrival, so it's counted.
+const cellCounts = {};
+Object.entries(tokens).forEach(([c, arr]) => {
+const n = arr.filter((p) => p >= 0 && p <= homeStart - 1 && globalRingIndex(game, c, p) === g).length;
+if (n > 0) cellCounts[c] = n;
+});
+const myTeamCount = Object.entries(cellCounts).reduce((s, [c, n]) => s + (c === color || isTeammate(c) ? n : 0), 0);
+
+const captureColor = (c) => {
+tokens[c].forEach((p, i) => {
+if (p >= 0 && p <= homeStart - 1 && globalRingIndex(game, c, p) === g) {
+tokens[c][i] = -1;
+captured.push({ color: c, idx: i, from: p });
+}
+});
+};
+
+// Rivals, grouped by team (or by their own color when there's no
+// team). A stack only falls when the arriving side's headcount on
+// this cell meets or beats it — this applies whether or not teams
+// are in play, so a lone token can never wipe out a same-color
+// blockade of 2+ just by landing next to it; it takes a matching
+// or larger stack of your own to actually dislodge one. The mover
+// that just landed always survives its own capturing move — only
+// tokens that were already sitting there get sent home. The plain
+// classic case (1 lone enemy) still resolves as an instant capture,
+// since 1 vs 1 already satisfies "meets or beats".
+const rivalGroups = new Map();
+Object.entries(cellCounts).forEach(([c, n]) => {
+if (c === color || isTeammate(c)) return;
+const t = teamOf(game, c);
+const key = t != null ? `team:${t}` : `solo:${c}`;
+if (!rivalGroups.has(key)) rivalGroups.set(key, { colors: [], count: 0 });
+const grp = rivalGroups.get(key);
+grp.colors.push(c);
+grp.count += n;
+});
+rivalGroups.forEach((grp) => {
+if (myTeamCount >= grp.count) grp.colors.forEach(captureColor);
+});
+
+// Teammates are governed purely by the Friendly Capture toggle, not
+// by headcount — unchanged from before.
+if (game.settings.friendlyCapture) {
+Object.keys(cellCounts).forEach((c) => { if (isTeammate(c)) captureColor(c); });
+}
+}
+}
+
+const justFinished = next === finished;
+return { tokens, captured, justFinished };
+}
+
+export function colorHasWon(tokens, color, ringLen) {
+const finished = ringLen + 5;
+return tokens[color].every((p) => p === finished);
+}
+
+export function teamOf(game, color) {
+const p = game.players.find((pl) => pl.colors.includes(color));
+return p ? p.team : null;
+}
+
+// A team wins once every color belonging to it has finished — not the
+// whole board. Only relevant when teamMode isn't "individual".
+export function teamHasWon(game) {
+if (game.settings.teamMode === "individual") return null;
+const teams = new Map();
+game.layout.colors.forEach((c) => {
+const t = teamOf(game, c);
+if (!t) return;
+if (!teams.has(t)) teams.set(t, []);
+teams.get(t).push(c);
+});
+for (const [team, colors] of teams) {
+if (colors.length && colors.every((c) => colorHasWon(game.tokens, c, game.layout.ringLen))) return team;
+}
+return null;
+}
+
+// Advances turn.turn.colorIndex to the next color still in play. In team
+// mode, once a color finishes, its turn slot doesn't just vanish from the
+// rotation — it's handed to a still-playing teammate, so that teammate
+// gets an extra roll in place of the finished one (in addition to their
+// own normal turn later in the rotation).
+export function nextColorIndex(game, fromIdx) {
+const order = game.turn.order;
+const ringLen = game.layout.ringLen;
+for (let step = 1; step <= order.length; step++) {
+const idx = (fromIdx + step) % order.length;
+const c = order[idx];
+if (!colorHasWon(game.tokens, c, ringLen)) return idx;
+const t = teamOf(game, c);
+if (t != null) {
+const mateIdx = order.findIndex((c2) => c2 !== c && teamOf(game, c2) === t && !colorHasWon(game.tokens, c2, ringLen));
+if (mateIdx !== -1) return mateIdx;
+}
+}
+return fromIdx;
+}
+
+====================================================================
+// lib\sound.js
+// All sound effects are synthesized with the Web Audio API — no audio
+// files to source/host. Respects game.settings.sound; safe to call even
+// before the browser has granted an audio-unlock gesture (it just resumes
+// on the next call once one occurs).
+let ctx = null;
+function getCtx() {
+if (typeof window === "undefined") return null;
+if (!ctx) {
+const AC = window.AudioContext || window.webkitAudioContext;
+if (!AC) return null;
+ctx = new AC();
+}
+if (ctx.state === "suspended") ctx.resume().catch(() => {});
+return ctx;
+}
+
+function tone(ac, { freq, start, dur, type = "sine", gain = 0.18, freqEnd }) {
+const osc = ac.createOscillator();
+const g = ac.createGain();
+osc.type = type;
+osc.frequency.setValueAtTime(freq, start);
+if (freqEnd) osc.frequency.exponentialRampToValueAtTime(Math.max(freqEnd, 1), start + dur);
+g.gain.setValueAtTime(0.0001, start);
+g.gain.exponentialRampToValueAtTime(gain, start + Math.min(0.02, dur * 0.3));
+g.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+osc.connect(g).connect(ac.destination);
+osc.start(start);
+osc.stop(start + dur + 0.02);
+}
+
+function noiseBurst(ac, { start, dur, gain = 0.14, hp = 800 }) {
+const bufferSize = Math.floor(ac.sampleRate * dur);
+const buffer = ac.createBuffer(1, bufferSize, ac.sampleRate);
+const data = buffer.getChannelData(0);
+for (let i = 0; i < bufferSize; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / bufferSize);
+const src = ac.createBufferSource();
+src.buffer = buffer;
+const filter = ac.createBiquadFilter();
+filter.type = "highpass";
+filter.frequency.value = hp;
+const g = ac.createGain();
+g.gain.setValueAtTime(gain, start);
+g.gain.exponentialRampToValueAtTime(0.001, start + dur);
+src.connect(filter).connect(g).connect(ac.destination);
+src.start(start);
+}
+
+export function unlockAudio() {
+getCtx();
+}
+
+// A ~1s rattly shuffle — several quick noise clicks of decreasing spacing,
+// meant to run underneath the dice's spin animation.
+export function playDiceShuffle(enabled = true) {
+if (!enabled) return;
+const ac = getCtx();
+if (!ac) return;
+const now = ac.currentTime;
+const clicks = 11;
+for (let i = 0; i < clicks; i++) {
+const t = now + i * 0.09 + Math.random() * 0.01;
+noiseBurst(ac, { start: t, dur: 0.045, gain: 0.1, hp: 1200 });
+}
+// a final little "settle" thud
+tone(ac, { freq: 180, start: now + 0.95, dur: 0.12, type: "triangle", gain: 0.12, freqEnd: 90 });
+}
+
+export function playMove(enabled = true) {
+if (!enabled) return;
+const ac = getCtx();
+if (!ac) return;
+tone(ac, { freq: 520, start: ac.currentTime, dur: 0.09, type: "sine", gain: 0.13, freqEnd: 420 });
+}
+
+export function playCapture(enabled = true) {
+if (!enabled) return;
+const ac = getCtx();
+if (!ac) return;
+const now = ac.currentTime;
+tone(ac, { freq: 300, start: now, dur: 0.22, type: "sawtooth", gain: 0.16, freqEnd: 90 });
+noiseBurst(ac, { start: now, dur: 0.12, gain: 0.15, hp: 300 });
+}
+
+export function playSafe(enabled = true) {
+if (!enabled) return;
+const ac = getCtx();
+if (!ac) return;
+const now = ac.currentTime;
+tone(ac, { freq: 660, start: now, dur: 0.14, type: "sine", gain: 0.13 });
+tone(ac, { freq: 880, start: now + 0.1, dur: 0.18, type: "sine", gain: 0.13 });
+}
+
+export function playVictory(enabled = true) {
+if (!enabled) return;
+const ac = getCtx();
+if (!ac) return;
+const now = ac.currentTime;
+[523, 659, 784, 1046].forEach((f, i) => {
+tone(ac, { freq: f, start: now + i * 0.12, dur: 0.28, type: "triangle", gain: 0.14 });
+});
+}
+
+====================================================================
+// lib\store.js
+// The ENTIRE application state lives here, in server memory. There is only
+// ever one room/session. Nothing is written to disk or any database.
+import { createGame, DEFAULT_SETTINGS } from "./gameEngine.js";
+
+class Room {
+constructor() {
+this.reset();
+}
+
+reset() {
+this.game = createGame(DEFAULT_SETTINGS);
+this.sessions = new Map(); // socketId -> { username }
+}
+
+// Fully destroys the game object, chat, reactions, player assignments —
+// per SRS §2 "After the game finishes". Keeps sockets connected so the
+// waiting room can reform instantly.
+hardReset() {
+const keepPlayers = this.game.players.map((p) => ({
+...p,
+colors: [],
+team: null,
+}));
+this.game = createGame(DEFAULT_SETTINGS);
+this.game.players = keepPlayers;
+}
+
+// Host-triggered, any time (even mid-match). Wipes everything — players,
+// colors, teams, chat, settings — and re-seeds only currently-connected
+// users as blank unassigned players, ready to configure a brand new game.
+endGame() {
+const connectedByUser = new Map();
+for (const [socketId, s] of this.sessions) connectedByUser.set(s.username, socketId);
+this.game = createGame(DEFAULT_SETTINGS);
+let seat = 1;
+for (const [uname, socketId] of connectedByUser) {
+this.game.players.push({
+id: uname, username: uname, seat: seat++,
+colors: [], team: null, isLocal: false, connected: true, socketId,
+});
+}
+}
+}
+
+// A module-level singleton survives across route-handler invocations within
+// the same Node process (this app intentionally runs a single custom
+// server.js process — see project README for why this matters).
+const globalForRoom = globalThis;
+export const room = globalForRoom.__LUDO_ROOM__ || (globalForRoom.__LUDO_ROOM__ = new Room());
+
+====================================================================
+// middleware.js
+import { NextResponse } from "next/server";
+import { SESSION_COOKIE } from "./lib/auth.js";
+
+export function middleware(req) {
+const user = req.cookies.get(SESSION_COOKIE)?.value;
+if (!user) {
+const url = req.nextUrl.clone();
+url.pathname = "/login";
+return NextResponse.redirect(url);
+}
+return NextResponse.next();
+}
+
+export const config = {
+matcher: ["/room/:path*", "/game/:path*"],
+};
+
+====================================================================
+// next.config.mjs
+/** @type {import('next').NextConfig} */
+const nextConfig = {
+reactStrictMode: true,
+};
+export default nextConfig;
+
+====================================================================
+// package.json
+{"name":"private-ludo","version":"1.0.0","private":true,"type":"module","description":"Private Multiplayer Ludo — Next.js + Socket.IO, in-memory single-room game server.","scripts":{"dev":"node server.cjs","build":"next build","start":"cross-env NODE_ENV=production node server.cjs","lint":"next lint"},"dependencies":{"cross-env":"7.0.3","ignore":"^7.0.6","nanoid":"5.0.7","next":"14.2.35","react":"18.3.1","react-dom":"18.3.1","socket.io":"4.7.5","socket.io-client":"4.7.5"},"devDependencies":{"autoprefixer":"10.4.19","postcss":"8.4.38","tailwindcss":"3.4.4"},"engines":{"node":">=18.18.0"}}
+
+====================================================================
+// postcss.config.cjs
+module.exports = {
+plugins: { tailwindcss: {}, autoprefixer: {} },
+};
+
+====================================================================
+// scripts\engine-unit-tests.mjs
+// Pure, deterministic tests against lib/gameEngine.js + lib/boardGeometry.js
+// directly — no server/socket involved, so these are fast and not subject
+// to dice-roll luck. Run with: node scripts/engine-unit-tests.mjs
+import { createGame, applyMove, buildLayout } from "../lib/gameEngine.js";
+import { buildCaptureWaypoints } from "../lib/boardGeometry.js";
+
+let failures = 0;
+function check(label, cond) {
+if (cond) console.log("✓", label);
+else { console.error("✗", label); failures++; }
+}
+
+// 1) A landed-on token gets captured, and the server reports exactly where
+//    it was (`from`) so the client can animate it walking back home.
+{
+const game = createGame({ playerCount: 2, mode: "classic", safeZones: false });
+game.tokens.red[0] = 5;
+game.tokens.yellow[0] = 36; // sits at the same global ring cell red will land on
+const result = applyMove(game, "red", 0, 5);
+check("capture occurs when landing on an unprotected opponent", result.captured.length === 1);
+check("captured entry reports the correct pre-capture `from` position", result.captured[0]?.from === 36);
+check("captured token is sent back to base (-1)", result.tokens.yellow[0] === -1);
+}
+
+// 2) Landing on a safe cell never captures.
+{
+const game = createGame({ playerCount: 2, mode: "classic", safeZones: true });
+game.tokens.red[0] = 3;
+game.tokens.yellow[0] = (8 - 26 + 52) % 52; // same global safe cell (arm offset 8)
+const result = applyMove(game, "red", 0, 5);
+check("no capture happens on a safe cell", result.captured.length === 0);
+}
+
+// 3) A token can never end up past "finished", even defensively.
+{
+const game = createGame({ playerCount: 2, mode: "classic" });
+game.tokens.red[0] = 56; // one step from finished (57)
+const result = applyMove(game, "red", 0, 6); // would overshoot to 62 if unclamped
+check("applyMove clamps overshoot to `finished` instead of exceeding it", result.tokens.red[0] === game.layout.ringLen + 5);
+}
+
+// 4) Reverse-path waypoints for the capture animation are well-formed for
+//    both board modes.
+for (const n of [2, 4, 6, 8]) {
+const layout = buildLayout(n);
+const color = layout.colors[layout.colors.length - 1];
+const colorIdx = layout.colors.length - 1;
+const wps = buildCaptureWaypoints(layout, color, colorIdx, 0, 20);
+const finite = wps.every((w) => Number.isFinite(w.x) && Number.isFinite(w.y));
+check(`[n=${n}, ${layout.mode}] capture waypoints are all finite pixel coords`, finite);
+check(`[n=${n}, ${layout.mode}] capture waypoints end at base`, wps[wps.length - 1].pos === -1);
+check(`[n=${n}, ${layout.mode}] capture waypoints are dense (one per cell, not sparsely strided)`, wps.length === 22); // 20 cells back to 0, plus 0 itself, plus base (-1)
+}
+
+if (failures > 0) {
+console.error(`\n${failures} check(s) failed.`);
+process.exit(1);
+}
+console.log("\nAll engine unit tests passed.");
+
+====================================================================
+// scripts\full-game-test.mjs
+import { io } from "socket.io-client";
+const BASE = "http://localhost:3311";
+async function login(username, password) {
+const res = await fetch(`${BASE}/api/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username, password }) });
+const cookie = res.headers.get("set-cookie");
+const data = await res.json();
+return cookie.split(";")[0];
+}
+function connect(cookie) {
+return new Promise((resolve, reject) => {
+const socket = io(BASE, { path: "/socket.io", extraHeaders: { Cookie: cookie }, transports: ["websocket"] });
+let s = null;
+const waiters = [];
+socket.on("connect_error", reject);
+socket.on("state", (g) => { s = g; waiters.splice(0).forEach((w) => w(g)); });
+socket.on("connect", () => resolve({
+socket,
+get state() { return s; },
+waitFor(pred, timeoutMs = 5000) {
+return new Promise((res2, rej2) => {
+if (s && pred(s)) return res2(s);
+const timer = setTimeout(() => rej2(new Error("waitFor timeout")), timeoutMs);
+waiters.push((g) => { if (pred(g)) { clearTimeout(timer); res2(g); } else { waiters.push(arguments.callee); } });
+});
+},
+}));
+});
+}
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function main() {
+const hostCookie = await login("host", "admin123");
+const p1Cookie = await login("riyaz", "123456");
+const host = await connect(hostCookie);
+const p1 = await connect(p1Cookie);
+await wait(200);
+host.socket.emit("host:updateSettings", { playerCount: 2, mode: "quick" });
+await wait(100);
+host.socket.emit("host:assignPlayer", { targetUsername: "host", addColor: "red" });
+host.socket.emit("host:assignPlayer", { targetUsername: "riyaz", addColor: "yellow" });
+await wait(150);
+host.socket.emit("host:start");
+await wait(200);
+console.log("started. tokens:", host.state.tokens, "mode:", host.state.settings.mode);
+
+let rounds = 0;
+const MAX = 3000;
+while (host.state.status === "playing" && rounds < MAX) {
+const cur = host.state;
+const color = cur.turn.order[cur.turn.colorIndex];
+const actor = color === "red" ? host : p1;
+const beforeIdx = cur.turn.colorIndex;
+const beforeRollNull = cur.turn.rolled === null;
+if (!beforeRollNull) { await wait(5); rounds++; continue; }
+actor.socket.emit("game:rollDice");
+// wait until either rolled becomes non-null (roll landed) or turn already advanced
+try {
+await new Promise((resolve, reject) => {
+const t = setTimeout(() => reject(new Error("roll ack timeout")), 2000);
+const check = () => {
+if (host.state.turn.rolled !== null || host.state.turn.colorIndex !== beforeIdx) { clearTimeout(t); resolve(); }
+else setTimeout(check, 10);
+};
+check();
+});
+} catch (e) { console.log("STALL at round", rounds, JSON.stringify(host.state.turn)); throw e; }
+
+if (host.state.turn.rolled !== null && host.state.turn.movable.length > 0) {
+actor.socket.emit("game:moveToken", { tokenIdx: host.state.turn.movable[0] });
+}
+// wait for turn to actually resolve (rolled back to null OR game finished)
+try {
+await new Promise((resolve, reject) => {
+const t = setTimeout(() => reject(new Error("resolve timeout")), 2000);
+const check = () => {
+if (host.state.turn.rolled === null || host.state.status === "finished") { clearTimeout(t); resolve(); }
+else setTimeout(check, 10);
+};
+check();
+});
+} catch (e) { console.log("STALL2 at round", rounds, JSON.stringify(host.state.turn)); throw e; }
+rounds++;
+if (rounds % 100 === 0) console.log(rounds, JSON.stringify(host.state.tokens));
+}
+console.log("FINAL rounds:", rounds, "status:", host.state.status, "winners:", host.state.winners, "tokens:", JSON.stringify(host.state.tokens));
+process.exit(host.state.status === "finished" ? 0 : 1);
+}
+main().catch((e) => { console.error("FAILED:", e); process.exit(1); });
+
+====================================================================
+// scripts\radial-test.mjs
+import { io } from "socket.io-client";
+const BASE = "http://localhost:3311";
+async function login(username, password) {
+const res = await fetch(`${BASE}/api/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username, password }) });
+const cookie = res.headers.get("set-cookie");
+const data = await res.json();
+if (!data.ok) throw new Error("login failed");
+return cookie.split(";")[0];
+}
+function connect(cookie) {
+return new Promise((resolve, reject) => {
+const socket = io(BASE, { path: "/socket.io", extraHeaders: { Cookie: cookie }, transports: ["websocket"] });
+let s = null;
+socket.on("connect_error", reject);
+socket.on("state", (g) => { s = g; });
+socket.on("connect", () => resolve({ socket, get state() { return s; } }));
+});
+}
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+async function main() {
+const hostCookie = await login("host", "admin123");
+const host = await connect(hostCookie);
+await wait(200);
+host.socket.emit("host:updateSettings", { playerCount: 8 });
+await wait(150);
+console.log("8p layout:", host.state.layout.mode, host.state.layout.colors, "ringLen:", host.state.layout.ringLen);
+const colors = host.state.layout.colors;
+colors.forEach((c) => host.socket.emit("host:assignPlayer", { targetUsername: "host", addColor: c }));
+await wait(100);
+// host now owns all colors (invalid setup for real play but fine to test engine/geometry only)
+console.log("host colors after assign-all attempt (only last one keeps, since single-color-per-color-unique dedups):", host.state.players[0].colors);
+process.exit(0);
+}
+main().catch((e) => { console.error("RADIAL TEST FAILED:", e); process.exit(1); });
+
+====================================================================
+// scripts\smoke-test.mjs
+// End-to-end check: login -> host configures a 4-player classic game ->
+// assigns colors/local guest -> starts -> plays until tokens leave base ->
+// resets. Run with the server already up:
+//   node server.cjs &  (or: npm run start &)
+//   node scripts/smoke-test.mjs
+import { io } from "socket.io-client";
+
+const BASE = process.env.LUDO_BASE_URL || "http://localhost:3311";
+
+async function login(username, password) {
+const res = await fetch(`${BASE}/api/login`, {
+method: "POST",
+headers: { "Content-Type": "application/json" },
+body: JSON.stringify({ username, password }),
+});
+const cookie = res.headers.get("set-cookie");
+const data = await res.json();
+if (!data.ok) throw new Error("login failed: " + JSON.stringify(data));
+return cookie.split(";")[0];
+}
+
+function connect(cookie, label) {
+return new Promise((resolve, reject) => {
+const socket = io(BASE, { path: "/socket.io", extraHeaders: { Cookie: cookie }, transports: ["websocket"] });
+let s = null;
+const waiters = [];
+socket.on("connect_error", (e) => reject(new Error(`${label} connect_error: ${e.message}`)));
+socket.on("state", (g) => { s = g; waiters.splice(0).forEach((fn) => fn(g)); });
+socket.on("host:startError", (errs) => console.log(`[${label}] startError:`, errs));
+socket.on("connect", () => resolve({
+socket, label,
+get state() { return s; },
+waitFor(pred, timeoutMs = 4000) {
+return new Promise((res2, rej2) => {
+if (s && pred(s)) return res2(s);
+const timer = setTimeout(() => rej2(new Error(`${label}: waitFor timeout`)), timeoutMs);
+const attempt = (g) => {
+if (pred(g)) { clearTimeout(timer); res2(g); }
+else waiters.push(attempt);
+};
+waiters.push(attempt);
+});
+},
+}));
+});
+}
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function playOneRound(host, actorsByColor) {
+const before = host.state;
+const color = before.turn.order[before.turn.colorIndex];
+const actor = actorsByColor(color);
+actor.socket.emit("game:rollDice");
+await host.waitFor((g) => g.turn.rolled !== null || g.turn.colorIndex !== before.turn.colorIndex || g.status !== "playing");
+const mid = host.state;
+if (mid.status !== "playing") return;
+if (mid.turn.rolled !== null && mid.turn.movable.length > 0) {
+actor.socket.emit("game:moveToken", { tokenIdx: mid.turn.movable[0] });
+}
+await host.waitFor((g) => g.turn.rolled === null || g.status !== "playing");
+}
+
+async function main() {
+const hostCookie = await login("host", "admin123");
+const p1Cookie = await login("riyaz", "123456");
+const p2Cookie = await login("rahul", "123456");
+console.log("✓ logins ok");
+
+const host = await connect(hostCookie, "host");
+const p1 = await connect(p1Cookie, "riyaz");
+const p2 = await connect(p2Cookie, "rahul");
+await wait(300);
+console.log("✓ 3 sockets connected, players:", host.state.players.map((p) => p.username));
+
+host.socket.emit("host:updateSettings", { playerCount: 4, teamMode: "individual", mode: "classic" });
+await host.waitFor((g) => g.layout.colors.length === 4);
+console.log("✓ layout colors:", host.state.layout.colors, "mode:", host.state.layout.mode);
+
+host.socket.emit("host:assignPlayer", { targetUsername: "host", addColor: "red" });
+host.socket.emit("host:assignPlayer", { targetUsername: "riyaz", addColor: "green" });
+host.socket.emit("host:assignPlayer", { targetUsername: "rahul", addColor: "yellow" });
+host.socket.emit("host:addLocalGuest", { name: "Local Guest" });
+await host.waitFor((g) => g.players.some((p) => p.isLocal));
+const guest = host.state.players.find((p) => p.isLocal);
+host.socket.emit("host:assignPlayer", { targetUsername: guest.username, addColor: "blue" });
+await wait(200);
+console.log("✓ assignments:", host.state.players.map((p) => `${p.username}:${p.colors.join(",")}`));
+
+host.socket.emit("host:start");
+await host.waitFor((g) => g.status === "playing");
+console.log("✓ status after start:", host.state.status, "current color:", host.state.turn.order[host.state.turn.colorIndex]);
+
+const actorsByColor = (color) => {
+const owner = host.state.players.find((p) => p.colors.includes(color));
+if (owner.username === "riyaz") return p1;
+if (owner.username === "rahul") return p2;
+return host; // host + host-controlled local guest
+};
+
+let rounds = 0;
+while (rounds < 300 && host.state.status === "playing") {
+await playOneRound(host, actorsByColor);
+rounds++;
+const anyOut = Object.values(host.state.tokens).some((arr) => arr.some((p) => p !== -1));
+if (anyOut && rounds >= 4) break; // enough real rounds to prove the loop works
+}
+const finalTokens = host.state.tokens;
+console.log(`✓ after ${rounds} rounds, tokens:`, JSON.stringify(finalTokens));
+const anyOut = Object.values(finalTokens).some((arr) => arr.some((p) => p !== -1));
+if (!anyOut) throw new Error(`no tokens left base after ${rounds} rounds — engine likely broken`);
+console.log("✓ dice/move/turn engine functioning (tokens left base)");
+
+host.socket.emit("host:playAgain");
+await host.waitFor((g) => g.status === "configuring");
+console.log("✓ status after playAgain:", host.state.status);
+
+process.exit(0);
+}
+
+main().catch((e) => { console.error("SMOKE TEST FAILED:", e); process.exit(1); });
+
+====================================================================
+// scripts\team-rules-test.mjs
+// Ad-hoc verification for the new team-play rules (majority capture, tie
+// = mutual destruction, teammate turn redirect, equivalent-move auto-pick).
+// Run with: node scripts/team-rules-test.mjs
+import { createGame, applyMove, allMovesEquivalent, nextColorIndex, colorHasWon } from "../lib/gameEngine.js";
+
+let failures = 0;
+function check(label, cond) {
+if (cond) console.log("✓", label);
+else { console.error("✗", label); failures++; }
+}
+
+function setupTeamGame() {
+const game = createGame({ playerCount: 4, mode: "classic", teamMode: "2teams", safeZones: false });
+game.players.push(
+{ id: "p1", username: "p1", colors: ["red"], team: "A", isLocal: false, connected: true },
+{ id: "p2", username: "p2", colors: ["yellow"], team: "A", isLocal: false, connected: true },
+{ id: "p3", username: "p3", colors: ["blue"], team: "B", isLocal: false, connected: true },
+{ id: "p4", username: "p4", colors: ["green"], team: "B", isLocal: false, connected: true },
+);
+game.turn.order = ["red", "blue", "yellow", "green"];
+return game;
+}
+// local-pos-on-a-given-global-cell helper — reads the real per-color arm
+// offset from the generated layout instead of assuming a fixed mapping.
+function localPosFor(game, color, globalCell) {
+const ringLen = game.layout.ringLen;
+const off = game.layout.startOffset[color];
+return (globalCell - off + ringLen) % ringLen;
+}
+
+// 1) Outnumbered: I land with 1 teammate token already present (2 total) vs their 1 -> capture them, no mutual loss.
+{
+const game = setupTeamGame();
+const G = 10;
+game.tokens.red[0] = localPosFor(game, "red", G) - 5; // red will roll 5 -> lands on global G
+game.tokens.yellow[0] = localPosFor(game, "yellow", G); // teammate already sitting on global G
+game.tokens.blue[0] = localPosFor(game, "blue", G); // one rival token on global G
+const result = applyMove(game, "red", 0, 5);
+check("2v1 (with teammate already there): rival captured", result.tokens.blue[0] === -1);
+check("2v1: my team's tokens both survive", result.tokens.red[0] === localPosFor(game, "red", G) && result.tokens.yellow[0] === localPosFor(game, "yellow", G));
+}
+
+// 2) Exact tie (1v1, the common case): defender captured, mover survives —
+//    landing tokens are never captured by their own capturing move.
+{
+const game = setupTeamGame();
+const G = 20;
+game.tokens.red[0] = localPosFor(game, "red", G) - 7;
+game.tokens.blue[0] = localPosFor(game, "blue", G); // lone rival, already there
+const result = applyMove(game, "red", 0, 7);
+check("1v1: pre-existing rival sent home", result.tokens.blue[0] === -1);
+check("1v1: the mover survives its own capturing move", result.tokens.red[0] === localPosFor(game, "red", G));
+}
+
+// 2b) Tied stacks (2v2): the whole rival stack goes home, my whole stack survives.
+{
+const game = setupTeamGame();
+const G = 5;
+game.tokens.red[0] = localPosFor(game, "red", G) - 3;
+game.tokens.yellow[0] = localPosFor(game, "yellow", G); // teammate already there
+game.tokens.blue[0] = localPosFor(game, "blue", G);
+game.tokens.green[0] = localPosFor(game, "green", G); // rival stack of 2
+const result = applyMove(game, "red", 0, 3);
+check("2v2 tie: whole rival stack sent home", result.tokens.blue[0] === -1 && result.tokens.green[0] === -1);
+check("2v2 tie: my whole stack survives", result.tokens.red[0] === localPosFor(game, "red", G) && result.tokens.yellow[0] === localPosFor(game, "yellow", G));
+}
+
+// 3) Outnumbered: I land alone (1) against a rival stack of 2 -> no capture, share cell.
+{
+const game = setupTeamGame();
+const G = 30;
+game.tokens.red[0] = localPosFor(game, "red", G) - 4;
+game.tokens.blue[0] = localPosFor(game, "blue", G);
+game.tokens.green[0] = localPosFor(game, "green", G); // second rival team member stacked on same cell
+const result = applyMove(game, "red", 0, 4);
+check("outnumbered (1v2): no capture at all", result.tokens.blue[0] !== -1 && result.tokens.green[0] !== -1 && result.tokens.red[0] === localPosFor(game, "red", G));
+}
+
+// 4) Teammate turn redirect: order is [red, blue, yellow, green]. Once red
+//    (team A) finishes, the rotation wrapping back around to red's slot
+//    (i.e. stepping forward from green) should hand that slot to yellow
+//    (red's still-playing teammate) instead of just wrapping to red.
+{
+const game = setupTeamGame();
+const finished = game.layout.ringLen + 5;
+game.tokens.red = [finished, finished, finished, finished]; // red is done
+const greenIdx = game.turn.order.indexOf("green");
+const idx = nextColorIndex(game, greenIdx);
+check("finished color's slot redirects to its living teammate", game.turn.order[idx] === "yellow");
+}
+
+// 5) allMovesEquivalent: all tokens still in base -> auto-pickable.
+{
+const game = createGame({ playerCount: 2, mode: "classic" });
+game.tokens.red = [-1, -1, -1, -1];
+check("all-in-base counts as equivalent", allMovesEquivalent(game, "red", [0, 1, 2]));
+}
+
+// 6) allMovesEquivalent: movable tokens stacked on the same cell -> equivalent.
+{
+const game = createGame({ playerCount: 2, mode: "classic" });
+game.tokens.red = [12, 12, -1, -1];
+check("stacked-on-same-cell counts as equivalent", allMovesEquivalent(game, "red", [0, 1]));
+}
+
+// 7) allMovesEquivalent: genuinely different positions -> NOT equivalent (real choice required).
+{
+const game = createGame({ playerCount: 2, mode: "classic" });
+game.tokens.red = [12, 20, -1, -1];
+check("different cells is NOT equivalent (requires real choice)", !allMovesEquivalent(game, "red", [0, 1]));
+}
+
+// 8) The exact reported bug: NO team mode at all, a lone attacker lands
+//    next to two same-color enemies already stacked together. It must
+//    NOT wipe out the whole stack — real Ludo requires a matching or
+//    larger stack of your own to dislodge a blockade like that.
+{
+const game = createGame({ playerCount: 4, mode: "classic", teamMode: "individual", safeZones: false });
+const ringLen = game.layout.ringLen;
+const off = game.layout.startOffset;
+const localPosFor = (color, G) => (G - off[color] + ringLen) % ringLen;
+const G = 5;
+game.tokens.blue[0] = localPosFor("blue", G) - 4;
+game.tokens.red[0] = localPosFor("red", G);
+game.tokens.red[1] = localPosFor("red", G); // 2 reds already stacked on the landing cell
+const result = applyMove(game, "blue", 0, 4);
+check("solo vs 2-stack (no team mode): neither red is captured", result.tokens.red[0] !== -1 && result.tokens.red[1] !== -1);
+check("solo vs 2-stack (no team mode): the blue mover still lands there (shares the cell)", result.tokens.blue[0] === localPosFor("blue", G));
+}
+
+// 9) Same setup, but now a second blue joins to match the count — the
+//    stack should fall, and the classic lone-vs-lone case must still be
+//    an instant capture with no team mode at all.
+{
+const game = createGame({ playerCount: 4, mode: "classic", teamMode: "individual", safeZones: false });
+const ringLen = game.layout.ringLen;
+const off = game.layout.startOffset;
+const localPosFor = (color, G) => (G - off[color] + ringLen) % ringLen;
+const G = 5;
+game.tokens.blue[0] = localPosFor("blue", G) - 4;
+game.tokens.blue[1] = localPosFor("blue", G); // a blue already there — now 2v2
+game.tokens.red[0] = localPosFor("red", G);
+game.tokens.red[1] = localPosFor("red", G);
+const result = applyMove(game, "blue", 0, 4);
+check("2v2 (no team mode): matching stack captures the blockade", result.tokens.red[0] === -1 && result.tokens.red[1] === -1);
+}
+{
+const game = createGame({ playerCount: 2, mode: "classic" });
+game.tokens.red[0] = 5;
+game.tokens.yellow[0] = 36; // same global ring cell red lands on with a roll of 5
+const result = applyMove(game, "red", 0, 5);
+check("classic lone-vs-lone (no team mode) is still an instant capture", result.captured.length === 1);
+}
+process.exit(failures ? 1 : 0);
+
+====================================================================
+// server.cjs
+// Custom server so a single Node process serves both the Next.js app and
+// the Socket.IO websocket endpoint. Run with `npm run dev` or `npm start`.
+const { createServer } = require("http");
+const next = require("next");
+const { Server } = require("socket.io");
+
+const dev = process.env.NODE_ENV !== "production";
+const port = process.env.PORT || 3000;
+const app = next({ dev });
+const handle = app.getRequestHandler();
+
+app.prepare().then(async () => {
+const httpServer = createServer((req, res) => handle(req, res));
+const io = new Server(httpServer, {
+cors: { origin: "*" },
+});
+
+const { registerSocketHandlers } = await import("./socket/index.js");
+registerSocketHandlers(io);
+
+httpServer.listen(port, () => {
+console.log(`> Private Ludo ready on http://localhost:${port}`);
+});
+});
+
+====================================================================
+// socket\index.js
+import { room } from "../lib/store.js";
+import { usernameFromCookieHeader } from "../lib/auth.js";
+import { isHost } from "../config/users.js";
+import {
+buildLayout, currentColor, computeMovable, applyMove,
+rollDiceValue, nextColorIndex, colorHasWon, emptyTokens, teamHasWon, allMovesEquivalent,
+} from "../lib/gameEngine.js";
+
+function publicState() {
+// Never trust the client with anything private; there isn't anything
+// private in a Ludo game, so we just broadcast the whole game object.
+return room.game;
+}
+
+function broadcast(io) {
+io.emit("state", publicState());
+}
+
+function findPlayer(username) {
+return room.game.players.find((p) => p.username === username);
+}
+
+// A socket may act for `color` if it directly owns it, or — for same-device
+// "local" seats added by the host — if the acting user IS the host, since
+// local guests share the host's browser/device and have no login of their own.
+function canActFor(username, color) {
+const game = room.game;
+const owner = game.players.find((p) => p.colors.includes(color));
+if (!owner) return false;
+if (owner.username === username) return true;
+if (owner.isLocal && isHost(username)) return true;
+return false;
+}
+
+function validateStart(game) {
+const errors = [];
+const assignedColors = new Set();
+game.players.forEach((p) => p.colors.forEach((c) => assignedColors.add(c)));
+const missing = game.layout.colors.filter((c) => !assignedColors.has(c));
+if (missing.length) errors.push(`Unassigned color(s): ${missing.join(", ")}`);
+const seen = new Set();
+game.players.forEach((p) => p.colors.forEach((c) => {
+if (seen.has(c)) errors.push(`Color "${c}" is assigned to more than one player.`);
+seen.add(c);
+}));
+const activePlayers = game.players.filter((p) => p.colors.length > 0);
+if (activePlayers.length < 2) errors.push("Need at least 2 connected players with colors assigned.");
+if (game.settings.teamMode !== "individual") {
+const noTeam = activePlayers.filter((p) => !p.team);
+if (noTeam.length) errors.push(`Missing team assignment for: ${noTeam.map((p) => p.username).join(", ")}`);
+}
+return errors;
+}
+
+export function registerSocketHandlers(io) {
+io.on("connection", (socket) => {
+const cookieHeader = socket.request.headers.cookie;
+const username = usernameFromCookieHeader(cookieHeader);
+if (!username) {
+socket.emit("auth:error", "Not logged in");
+socket.disconnect(true);
+return;
+}
+room.sessions.set(socket.id, { username });
+
+// --- join / rejoin -----------------------------------------------
+let player = findPlayer(username);
+if (!player) {
+player = {
+id: username,
+username,
+seat: room.game.players.length + 1,
+colors: [],
+team: null,
+isLocal: false,
+connected: true,
+socketId: socket.id,
+};
+room.game.players.push(player);
+} else {
+player.connected = true;
+player.socketId = socket.id;
+}
+socket.emit("session", { username, isHost: isHost(username) });
+broadcast(io);
+
+// --- host: match settings -----------------------------------------
+socket.on("host:updateSettings", (partialSettings) => {
+if (!isHost(username) || room.game.status === "playing") return;
+room.game.settings = { ...room.game.settings, ...partialSettings };
+const layout = buildLayout(room.game.settings.playerCount, room.game.settings.colorOrder);
+room.game.layout = { mode: layout.mode, n: layout.n, colors: layout.colors, ringLen: layout.ringLen, startOffset: layout.startOffset };
+// Drop colors that no longer exist in the new layout.
+const valid = new Set(layout.colors);
+room.game.players.forEach((p) => { p.colors = p.colors.filter((c) => valid.has(c)); });
+// Player count / mode changed while still configuring — always
+// regenerate a fresh token set so "Quick Start" and player-count
+// changes actually take effect (and no stale color keys linger).
+room.game.tokens = emptyTokens(layout.colors, room.game.settings.mode);
+broadcast(io);
+});
+
+// --- host: assign a color/team/mode to a player --------------------
+socket.on("host:assignPlayer", ({ targetUsername, addColor, removeColor, team, isLocal, seat }) => {
+if (!isHost(username) || room.game.status === "playing") return;
+const target = findPlayer(targetUsername);
+if (!target) return;
+if (addColor && room.game.layout.colors.includes(addColor)) {
+room.game.players.forEach((p) => { p.colors = p.colors.filter((c) => c !== addColor); });
+if (!target.colors.includes(addColor)) target.colors.push(addColor);
+}
+if (removeColor) target.colors = target.colors.filter((c) => c !== removeColor);
+if (team !== undefined) target.team = team;
+if (isLocal !== undefined) target.isLocal = isLocal;
+if (seat !== undefined) target.seat = seat;
+broadcast(io);
+});
+
+// --- host: add a "local" guest seat (same-device player) -----------
+socket.on("host:addLocalGuest", ({ name }) => {
+if (!isHost(username) || room.game.status === "playing") return;
+const guestId = `local-${Date.now()}`;
+room.game.players.push({
+id: guestId, username: name || `Guest ${room.game.players.length + 1}`,
+seat: room.game.players.length + 1, colors: [], team: null,
+isLocal: true, connected: true, socketId: null,
+});
+broadcast(io);
+});
+
+// --- host: start match ----------------------------------------------
+socket.on("host:start", () => {
+if (!isHost(username)) return;
+const errors = validateStart(room.game);
+if (errors.length) { socket.emit("host:startError", errors); return; }
+// Fresh, guaranteed-correct token seeding for the chosen mode —
+// don't rely on whatever tokens happened to be left over.
+room.game.tokens = emptyTokens(room.game.layout.colors, room.game.settings.mode);
+room.game.status = "playing";
+room.game.turn.order = room.game.layout.colors.slice();
+room.game.turn.colorIndex = 0;
+room.game.turn.consecutiveSixes = 0;
+room.game.turn.rolled = null;
+room.game.turn.movable = [];
+room.game.turn.awaitingMove = false;
+room.game.turn.seq = 0;
+room.game.winners = [];
+room.game.createdAt = Date.now();
+broadcast(io);
+});
+
+// --- host: play again / reset ---------------------------------------
+socket.on("host:playAgain", () => {
+if (!isHost(username)) return;
+room.hardReset();
+broadcast(io);
+});
+
+// --- host: end game (any time, even mid-match) — full wipe -----------
+socket.on("host:endGame", () => {
+if (!isHost(username)) return;
+room.endGame();
+broadcast(io);
+});
+
+// --- gameplay: roll dice ---------------------------------------------
+socket.on("game:rollDice", () => {
+const game = room.game;
+if (game.status !== "playing") return;
+const color = currentColor(game);
+if (!canActFor(username, color)) return; // not your color
+if (game.turn.rolled !== null) return; // already rolled this turn
+const seq = ++game.turn.seq; // invalidates any earlier in-flight timers for this turn
+const value = rollDiceValue();
+game.turn.rolled = value;
+const movable = computeMovable(game, color, value);
+game.turn.movable = movable;
+
+if (value === 6) {
+game.turn.consecutiveSixes += 1;
+} else {
+game.turn.consecutiveSixes = 0;
+}
+
+const threeSixForfeit = game.settings.threeSixRule && game.turn.consecutiveSixes >= 3;
+if (threeSixForfeit || movable.length === 0) {
+game.turn.movable = []; // nothing is legally clickable during the forfeit pause
+io.emit("dice:rolled", { color, value });
+setTimeout(() => {
+if (game.turn.seq !== seq) return; // a newer roll/reset already superseded this one
+game.turn.consecutiveSixes = 0;
+game.turn.rolled = null;
+game.turn.movable = [];
+game.turn.colorIndex = nextColorIndex(game, game.turn.colorIndex);
+broadcast(io);
+}, 700);
+broadcast(io);
+return;
+}
+
+if (game.settings.autoMove && allMovesEquivalent(game, color, movable)) {
+const tokenIdx = movable[0];
+// Clear `movable` immediately so a concurrent/duplicate moveToken
+// call can't also resolve this same roll (server stays authoritative
+// and single-writer even under a racy or malicious client).
+game.turn.movable = [];
+io.emit("dice:rolled", { color, value });
+setTimeout(() => {
+if (game.turn.seq !== seq) return;
+resolveMove(io, color, tokenIdx, value);
+}, 550);
+broadcast(io);
+return;
+}
+
+io.emit("dice:rolled", { color, value });
+broadcast(io);
+});
+
+// --- gameplay: move a token -------------------------------------------
+socket.on("game:moveToken", ({ tokenIdx }) => {
+const game = room.game;
+if (game.status !== "playing") return;
+const color = currentColor(game);
+if (!canActFor(username, color)) return;
+if (game.turn.rolled === null) return;
+if (!game.turn.movable.includes(tokenIdx)) return;
+game.turn.seq++; // supersede any pending timer for this roll
+resolveMove(io, color, tokenIdx, game.turn.rolled);
+});
+
+// --- chat --------------------------------------------------------------
+socket.on("chat:send", (text) => {
+if (!text || !text.trim()) return;
+const msg = { id: `${Date.now()}-${Math.random()}`, username, text: String(text).slice(0, 500), ts: Date.now() };
+room.game.chat.push(msg);
+if (room.game.chat.length > 200) room.game.chat.shift();
+io.emit("chat:message", msg);
+});
+
+socket.on("chat:typing", (isTyping) => {
+socket.broadcast.emit("chat:typing", { username, isTyping: !!isTyping });
+});
+
+// --- reactions -----------------------------------------------------------
+socket.on("reaction:send", (emoji) => {
+const allowed = ["👍", "😂", "🔥", "😮", "🎉", "❤️", "👏"];
+if (!allowed.includes(emoji)) return;
+const r = { id: `${Date.now()}-${Math.random()}`, username, emoji, ts: Date.now() };
+io.emit("reaction:show", r);
+});
+
+// --- disconnect ----------------------------------------------------------
+socket.on("disconnect", () => {
+room.sessions.delete(socket.id);
+const p = findPlayer(username);
+if (p) p.connected = false;
+broadcast(io);
+});
+});
+
+function resolveMove(io, color, tokenIdx, roll) {
+const game = room.game;
+const { tokens, captured, justFinished } = applyMove(game, color, tokenIdx, roll);
+game.tokens = tokens;
+game.lastCapture = captured.length ? { at: Date.now(), captured, by: color } : null;
+
+const teamMode = game.settings.teamMode !== "individual";
+const wonColors = game.layout.colors.filter((c) => colorHasWon(game.tokens, c, game.layout.ringLen));
+wonColors.forEach((c) => { if (!game.winners.includes(c)) game.winners.push(c); });
+
+const winningTeam = teamMode ? teamHasWon(game) : null;
+const allDone = winningTeam
+? true
+: game.layout.colors.every((c) => colorHasWon(game.tokens, c, game.layout.ringLen))
+|| (!teamMode && game.winners.length >= game.layout.colors.length - 1);
+
+const extraTurn = game.settings.extraTurnOnSix && roll === 6 && !allDone;
+const captureBonus = game.settings.extraTurnOnSix && captured.length > 0 && !allDone;
+
+game.turn.rolled = null;
+game.turn.movable = [];
+
+if (allDone) {
+game.status = "finished";
+if (winningTeam) game.winningTeam = winningTeam;
+broadcast(io);
+return;
+}
+
+if (!(extraTurn || captureBonus || justFinished)) {
+game.turn.colorIndex = nextColorIndex(game, game.turn.colorIndex);
+game.turn.consecutiveSixes = 0;
+}
+broadcast(io);
+}
+}
+
+====================================================================
+// tailwind.config.cjs
+/** @type {import('tailwindcss').Config} */
+module.exports = {
+content: ["./app/**/*.{js,jsx}", "./components/**/*.{js,jsx}"],
+theme: {
+extend: {
+fontFamily: {
+display: ["'Baloo 2'", "system-ui", "sans-serif"],
+},
+boxShadow: {
+panel: "0 12px 30px rgba(0,0,0,0.35)",
+},
+colors: {
+ink: "#0b1220",
+},
+keyframes: {
+floaty: { "0%,100%": { transform: "translateY(0)" }, "50%": { transform: "translateY(-4px)" } },
+popin: { "0%": { transform: "scale(0.6)", opacity: 0 }, "100%": { transform: "scale(1)", opacity: 1 } },
+},
+animation: {
+floaty: "floaty 2.4s ease-in-out infinite",
+popin: "popin 0.25s cubic-bezier(.2,.9,.3,1.3)",
+},
+},
+},
+plugins: [],
+};
+
+====================================================================
