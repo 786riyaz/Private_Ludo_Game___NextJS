@@ -485,7 +485,18 @@ j.totalMs,
 () => setMovers((prev) => prev.filter((m) => m.id !== j.id))
 )
 );
-return () => cancels.forEach((cancel) => cancel());
+return () => {
+cancels.forEach((cancel) => cancel());
+// If this effect is cleaned up before its movers finish animating
+// (e.g. an extra-turn roll moves again before the previous move's
+// tween completes), the cancelled tweens above never call their
+// onDone. Without this, that mover is orphaned in state forever —
+// frozen mid-path, with the real token hidden behind it until a
+// page refresh. Removing it here lets the real token immediately
+// snap to its correct (already server-confirmed) position instead.
+const idsFromThisRun = new Set(jobs.map((j) => j.id));
+setMovers((prev) => prev.filter((m) => !idsFromThisRun.has(m.id)));
+};
 // eslint-disable-next-line react-hooks/exhaustive-deps
 }, [game.tokens]);
 
@@ -531,7 +542,21 @@ g.totalMs,
 )
 );
 
-return () => { cancels.forEach((cancel) => cancel()); timersRef.current.forEach(clearTimeout); timersRef.current = []; };
+return () => {
+cancels.forEach((cancel) => cancel());
+timersRef.current.forEach(clearTimeout);
+timersRef.current = [];
+// If this effect is cleaned up before its ghosts finish animating
+// (e.g. a second capture fires in quick succession — an extra turn,
+// or another token landing on a fresh cell before the first bump-home
+// run completes), the cancelled tweens above never call their onDone.
+// Without this, that ghost is orphaned in state forever — frozen
+// mid-flight, with the real (already sent-home) token hidden behind
+// it until a page refresh. Removing it here lets the real token
+// immediately reflect its correct, already server-confirmed position.
+const idsFromThisRun = new Set(newGhosts.map((g) => g.id));
+setGhosts((prev) => prev.filter((g) => !idsFromThisRun.has(g.id)));
+};
 // eslint-disable-next-line react-hooks/exhaustive-deps
 }, [lastCapture]);
 
