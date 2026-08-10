@@ -70,9 +70,7 @@ function mergeFiles(files) {
 
       writeStream.write(`\n// ${file}\n`);
       writeStream.write(content);
-      writeStream.write(
-        "\n===================================================================="
-      );
+      writeStream.write("\n====================================================================");
     } catch (err) {
       console.log(`Skipping binary or unreadable file: ${file}`);
     }

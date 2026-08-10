@@ -298,16 +298,16 @@ board's cream-colored token tray */}
 {game.layout.colors.map((color, i) => {
 const p = geo.baseBoxPixel(i);
 return (
-<rect key={`box-${color}`} x={p.x - CELL * 1.15} y={p.y - CELL * 1.15} width={CELL * 2.3} height={CELL * 2.3} rx={CELL * 0.4}
-fill="#fbf7ec" stroke={COLOR_HEX[color]} strokeWidth={2} opacity={0.96}
-style={{ filter: "drop-shadow(0 3px 5px rgba(0,0,0,0.25))" }} />
+<rect key={`box-${color}`} x={p.x - CELL * 1.45} y={p.y - CELL * 1.45} width={CELL * 2.9} height={CELL * 2.9} rx={CELL * 0.45}
+fill="#fbf7ec" stroke={COLOR_HEX[color]} strokeWidth={2.5} opacity={0.96}
+style={{ filter: "drop-shadow(0 3px 6px rgba(0,0,0,0.3))" }} />
 );
 })}
 {game.layout.colors.map((color, i) => (
 <g key={`slots-${color}`}>
 {[0, 1, 2, 3].map((slot) => {
 const p = geo.basePixel(i, slot);
-return <circle key={slot} cx={p.x} cy={p.y} r={CELL * 0.26} fill="none" stroke={COLOR_HEX[color]} strokeWidth={2} strokeDasharray="3 4" opacity={0.35} />;
+return <circle key={slot} cx={p.x} cy={p.y} r={CELL * 0.32} fill="none" stroke={COLOR_HEX[color]} strokeWidth={2} strokeDasharray="3 4" opacity={0.35} />;
 })}
 </g>
 ))}
@@ -377,8 +377,10 @@ const a1 = geo.ringCellPixel((startG + 1) % geo.ringLen);
 const dx = a1.x - a0.x, dy = a1.y - a0.y;
 const len = Math.hypot(dx, dy) || 1;
 const ux = dx / len, uy = dy / len;
-const midA = geo.ringAngle(startG);
-const outward = polar(midA, geo.rRing + geo.ringCellSize);
+const a0radius = Math.hypot(a0.x, a0.y) || 1;
+// Push straight outward along a0's own direction from center — derived
+// from its coordinates directly rather than a separate angle lookup.
+const outward = { x: (a0.x / a0radius) * (a0radius + geo.ringCellSize * 1.3), y: (a0.y / a0radius) * (a0radius + geo.ringCellSize * 1.3) };
 const back = { x: outward.x - ux * CELL * 0.32, y: outward.y - uy * CELL * 0.32 };
 const fwd = { x: outward.x + ux * CELL * 0.32, y: outward.y + uy * CELL * 0.32 };
 const nx = -uy, ny = ux;
@@ -410,18 +412,18 @@ return (
 
 {tokens.filter((t) => t.kind !== "finished").map((t) => (
 <TokenGlyph
-key={`${t.color}-${t.idx}`} t={t} color={t.color} size={CELL * 0.42}
+key={`${t.color}-${t.idx}`} t={t} color={t.color} size={CELL * 0.46}
 movable={movable && movable.color === t.color && movable.indices.includes(t.idx)}
 onClick={() => onTokenClick(t.idx)} speedMs={speedMs}
 />
 ))}
 
 {ghosts.map((g) => (
-<CaptureGhost key={g.id} color={g.color} x={g.x} y={g.y} size={CELL * 0.42} />
+<CaptureGhost key={g.id} color={g.color} x={g.x} y={g.y} size={CELL * 0.46} />
 ))}
 
 {movers.map((m) => (
-<MovingToken key={m.id} color={m.color} x={m.x} y={m.y} size={CELL * 0.42} />
+<MovingToken key={m.id} color={m.color} x={m.x} y={m.y} size={CELL * 0.46} />
 ))}
 </svg>
 );
