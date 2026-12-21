@@ -7,9 +7,10 @@ dist
 build
 =============================================================
 Documentations ::: 
+00_SRS
+00_UT
 000 Docs
-000 UT
-README.md
+III_README.md
 =============================================================
 Uploaded Images and Other Images :::
 public
@@ -21,6 +22,7 @@ III_package.json
 package-lock.json
 =============================================================
 Merge Files ::: 
+00_File_Merger_Tool
 merge-ignore.txt
 Merged Files.txt
 mergeFiles.js
@@ -34,14 +36,3 @@ postcss.config.mjs
 tsconfig.json
 .env.local
 =============================================================
-00_File_Merger_Tool
-00_Old_Versions
-00_SRS
-00_UT
-utils
-Database
-III_logs
-III_globals.css
-000 Pending Things to do.md
-000 Riyaz Notes.md
-New UI HTML
