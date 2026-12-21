@@ -10,7 +10,7 @@
 ![Socket.IO](https://img.shields.io/badge/Socket.IO-4.7-010101?logo=socketdotio&logoColor=white)
 ![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-3.4-06B6D4?logo=tailwindcss&logoColor=white)
 
-[Screenshots](#screenshots) · [Features](#key-features) · [Game Rules](#game-rules) · [Architecture](#system-architecture) · [Events](#api-documentation) · [Setup](#installation--setup)
+[Live Application](https://private-ludo-game.onrender.com) · [Screenshots](#screenshots) · [Features](#key-features) · [Game Rules](#game-rules) · [Architecture](#system-architecture) · [Events](#api-documentation) · [Setup](#installation--setup)
 
 </div>
 
@@ -502,6 +502,8 @@ Failures are listed in the host panel. Invalid or out-of-turn game events are ig
 - Sound effects need no asset downloads.
 
 ## Deployment
+
+**Live application:** [private-ludo-game.onrender.com](https://private-ludo-game.onrender.com), hosted on Render.
 
 Deploy as a **single, continuously running Node.js instance** on a host that supports WebSockets.
 
